@@ -2,6 +2,11 @@
 .git
 .gitignore
 
+# Local secrets and configuration
+.env*
+certs/
+error_dump.json
+
 # Python
 __pycache__/
 *.pyc
