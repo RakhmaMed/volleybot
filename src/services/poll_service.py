@@ -107,6 +107,14 @@ def _round_subscription_price(value: float) -> int:
     return round(value / 10) * 10
 
 
+def _enabled_paid_polls() -> list[PollTemplate]:
+    return [
+        p
+        for p in get_poll_templates()
+        if int(p.get("cost", 0) or 0) > 0 and int(p.get("enabled", 1) or 0) == 1
+    ]
+
+
 def calculate_subscription(
     paid_polls: list[PollTemplate],
     votes_by_poll: dict[str, set[int]],
@@ -482,12 +490,7 @@ class PollService:
             if parsed_target_month.strftime("%Y-%m") != target_month:
                 raise ValueError("target_month must use YYYY-MM format")
 
-        poll_templates = get_poll_templates()
-        paid_polls = [
-            p
-            for p in poll_templates
-            if int(p.get("cost", 0) or 0) > 0 and int(p.get("enabled", 1) or 0) == 1
-        ]
+        paid_polls = _enabled_paid_polls()
         if not paid_polls:
             return None
 
@@ -1530,8 +1533,10 @@ class PollService:
                     votes_by_poll[poll_target] = set()
                 votes_by_poll[poll_target].add(user_id)
 
-        poll_templates = get_poll_templates()
-        paid_polls = [p for p in poll_templates if int(p.get("cost", 0) or 0) > 0]
+        offered_names = {name for name in option_poll_names if name is not None}
+        paid_polls = [
+            p for p in _enabled_paid_polls() if p.get("name") in offered_names
+        ]
         for template in paid_polls:
             name = str(template.get("name", ""))
             subs = sorted(votes_by_poll.get(name, set()))
@@ -1727,14 +1732,14 @@ class PollService:
                     f"• {escape_html(h.name)}: {h.cost_per_game} ₽ × {h.games_in_month} = {h.monthly_rent} ₽ — "
                     f"<b>нет подписчиков</b>"
                 )
-        if result.price_per_hall > 0:
+        if result.paid_polls and result.price_per_hall > 0:
             lines.append(f"\n💰 Абонемент на 1 зал: <b>{result.price_per_hall} ₽</b>")
             tier_prices = result.tier_prices or {
                 1: result.price_per_hall,
                 2: result.combo_price,
             }
             for hall_count in sorted(tier_prices):
-                if hall_count < 2:
+                if not 2 <= hall_count <= len(result.paid_polls):
                     continue
                 halls_label = PollService._format_halls_count(hall_count)
                 lines.append(
