@@ -170,7 +170,14 @@ server {
 
 ### Fly.io
 
-Несекретные переменные окружения заданы в `fly.toml`. Секреты (`TELEGRAM_TOKEN`, `CHAT_ID`, `ADMIN_USER_ID`, `WEBHOOK_SECRET`, реквизиты оплаты) задавайте через Fly secrets.
+При пуше в `main` GitHub Actions параллельно деплоит оба приложения. Для каждого нужен отдельный секрет репозитория (Settings → Secrets and variables → Actions) с токеном деплоя Fly.io:
+
+| Приложение | Конфигурация | Секрет GitHub Actions |
+|---|---|---|
+| `volleybot` | `fly.toml` | `FLY_API_TOKEN` |
+| `volgaybot` | `fly.gay.toml` | `FLY_API_TOKEN_VOLGAYBOT` |
+
+Для ручного деплоя используйте `fly deploy --config fly.toml` или `fly deploy --config fly.gay.toml`. Несекретные параметры задаются в соответствующем TOML-файле. Секреты бота (`TELEGRAM_TOKEN`, `CHAT_ID`, `ADMIN_USER_ID`, `WEBHOOK_SECRET`, реквизиты оплаты) задавайте через Fly secrets отдельно для каждого приложения.
 
 Для работы с SQLite на Fly используйте:
 
