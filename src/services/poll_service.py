@@ -38,6 +38,7 @@ from ..db import (
     ensure_player,
     get_fund_balance,
     get_game,
+    get_game_skips,
     get_monthly_game_by_target_month,
     get_open_game_by_template_id,
     get_open_games,
@@ -65,10 +66,10 @@ from ..types import (
 )
 from ..utils import (
     call_with_network_retry,
-    count_games_in_month,
     escape_html,
     format_player_link,
     get_next_month_str,
+    monthly_game_schedule,
     normalize_telegram_username,
     retry_async,
     save_error_dump,
@@ -121,6 +122,7 @@ def calculate_subscription(
     target_month: str | None = None,
     fund_balance: int = 0,
     single_game_income_stats: dict[str, Any] | None = None,
+    game_skips: list[tuple[str, int | None]] | None = None,
 ) -> SubscriptionResult:
     """
     Бюджетный расчёт стоимости абонемента без побочных эффектов.
@@ -151,8 +153,9 @@ def calculate_subscription(
         name = str(template.get("name", ""))
         poll_template_id = template["id"]
         cost_per_game = int(template.get("cost_per_game", 0) or 0)
-        game_day = str(template.get("game_day", "*") or "*")
-        games_in_month = count_games_in_month(game_day, target_month, GAMES_PER_MONTH)
+        games_in_month, skipped_dates = monthly_game_schedule(
+            template, target_month, game_skips or []
+        )
         monthly_rent = cost_per_game * games_in_month
         subs_set = votes_by_poll.get(name, set())
         num_subs = len(subs_set)
@@ -166,6 +169,7 @@ def calculate_subscription(
                 name=name,
                 cost_per_game=cost_per_game,
                 games_in_month=games_in_month,
+                skipped_dates=skipped_dates,
                 monthly_rent=monthly_rent,
                 num_subs=num_subs,
                 per_person=0,  # заполним ниже
@@ -490,7 +494,15 @@ class PollService:
             if parsed_target_month.strftime("%Y-%m") != target_month:
                 raise ValueError("target_month must use YYYY-MM format")
 
-        paid_polls = _enabled_paid_polls()
+        target_month_snapshot = target_month or get_next_month_str(
+            datetime.now(timezone.utc)
+        )
+        skips = get_game_skips()
+        paid_polls = [
+            p
+            for p in _enabled_paid_polls()
+            if monthly_game_schedule(p, target_month_snapshot, skips)[0] > 0
+        ]
         if not paid_polls:
             return None
 
@@ -502,9 +514,6 @@ class PollService:
         ) + ("Смотреть результат",)
         option_poll_names = tuple(str(poll.get("name") or "") for poll in paid_polls) + (
             None,
-        )
-        target_month_snapshot = target_month or get_next_month_str(
-            datetime.now(timezone.utc)
         )
 
         return PollCreationSpec(
@@ -1537,12 +1546,6 @@ class PollService:
         paid_polls = [
             p for p in _enabled_paid_polls() if p.get("name") in offered_names
         ]
-        for template in paid_polls:
-            name = str(template.get("name", ""))
-            subs = sorted(votes_by_poll.get(name, set()))
-            template["subs"] = subs
-            save_poll_template(template)
-
         # --- Расчёт стоимости абонемента ---
         total_voters = len(data.monthly_votes)
         target_month = self._resolve_target_month(data)
@@ -1558,7 +1561,18 @@ class PollService:
             target_month,
             fund_balance,
             single_game_income_stats,
+            game_skips=get_game_skips(),
         )
+        # За время голосования у зала могли отменить все игры месяца.
+        billed_ids = {h.poll_template_id for h in result.paid_polls}
+        for template in paid_polls:
+            template["subs"] = (
+                sorted(votes_by_poll.get(template["name"], set()))
+                if template["id"] in billed_ids
+                else []
+            )
+            save_poll_template(template)
+
         # Касса не меняется при закрытии опроса — уменьшается только при оплате залов
 
         # Применяем списания к БД
@@ -1732,6 +1746,8 @@ class PollService:
                     f"• {escape_html(h.name)}: {h.cost_per_game} ₽ × {h.games_in_month} = {h.monthly_rent} ₽ — "
                     f"<b>нет подписчиков</b>"
                 )
+            if h.skipped_dates:
+                lines.append(f"  Отменены игры: {', '.join(h.skipped_dates)}")
         if result.paid_polls and result.price_per_hall > 0:
             lines.append(f"\n💰 Абонемент на 1 зал: <b>{result.price_per_hall} ₽</b>")
             tier_prices = result.tier_prices or {

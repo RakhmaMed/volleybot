@@ -1,6 +1,6 @@
 """Тесты для обработчиков команд."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,9 +8,11 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import CallbackQuery, Chat, Message, PollAnswer, Update
 
 from src.db import (
+    add_game_skip,
     close_game,
     create_game,
     ensure_player,
+    get_game_skips,
     get_player_info,
     get_poll_templates,
     init_db,
@@ -1692,6 +1694,85 @@ class TestPollAnswerHandler:
 
 @pytest.mark.asyncio
 class TestMonthlyAndStatsHandlers:
+    async def test_game_skip_commands(
+        self, admin_user, regular_user, admin_service, temp_db
+    ):
+        hall_id = save_poll_template({"name": "Академия", "message": "Игра?"})
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher(
+            admin_service=admin_service,
+            scheduler=MagicMock(),
+            bot_state_service=MagicMock(),
+            poll_service=PollService(),
+        )
+        register_handlers(dp, bot)
+
+        async def send(text, user=admin_user):
+            message = Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                from_user=user,
+                text=text,
+                chat=Chat(id=-1001234567890, type="supergroup"),
+            )
+            await dp.feed_update(bot, Update(update_id=1, message=message))
+
+        with patch("src.handlers.refresh_scheduler") as refresh:
+            await send("/skip 2099-01-01", regular_user)
+            await send("/skip 2099-02-30")
+            await send("/skip 2099-01-01 9999")
+            await send("/skip 2000-01-01")
+            assert get_game_skips() == []
+            with patch(
+                "src.handlers.get_monthly_game_by_target_month",
+                return_value={"status": "closed"},
+            ):
+                await send(f"/skip 2099-01-01 {hall_id}")
+            assert "Списания не изменены" in bot.call_args.args[0].text
+            assert get_game_skips() == [("2099-01-01", hall_id)]
+            await send("/skip")
+            assert "2099-01-01 — Академия" in bot.call_args.args[0].text
+            await send(f"/unskip 2099-01-01 {hall_id}")
+            assert get_game_skips() == []
+            await send("/skip 2099-01-01")
+            await send("/skip 2099-01-01")
+            assert get_game_skips() == [("2099-01-01", None)]
+            await send("/unskip 2099-01-01")
+            assert get_game_skips() == []
+            assert refresh.call_count == 4
+
+    async def test_hall_payment_rechecks_game_skips(
+        self, admin_user, admin_service, temp_db
+    ):
+        hall_id = save_poll_template(
+            {
+                "name": "Академия",
+                "message": "Игра?",
+                "game_day": "fri",
+                "cost_per_game": 1500,
+            }
+        )
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher(admin_service=admin_service)
+        register_handlers(dp, bot)
+        callback = CallbackQuery(
+            id="pay",
+            from_user=admin_user,
+            chat_instance="chat",
+            data=f"hall_pay:{hall_id}:2027-01",
+            message=Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                chat=Chat(id=-1001234567890, type="supergroup"),
+            ),
+        )
+        add_game_skip("2027-01-01", hall_id)
+        with patch(
+            "src.handlers.record_hall_payment_atomic", return_value="success"
+        ) as pay:
+            await dp.feed_update(bot, Update(update_id=1, callback_query=callback))
+        pay.assert_called_once_with(admin_user.id, hall_id, "2027-01", 6000, "Академия")
+
     async def test_open_monthly_uses_poll_service_open_method(
         self, admin_user, admin_service, temp_db
     ):

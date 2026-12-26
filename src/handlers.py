@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Never
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -31,12 +32,14 @@ from aiogram.types import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .db import (
+    add_game_skip,
     add_poll_subscription,
     create_backup,
     ensure_player,
     find_player_by_name,
     get_all_players,
     get_fund_balance,
+    get_game_skips,
     get_guest_players,
     get_monthly_game_by_target_month,
     get_open_monthly_game,
@@ -50,6 +53,7 @@ from .db import (
     get_unpaid_halls,
     load_state,
     record_hall_payment_atomic,
+    remove_game_skip,
     rename_player,
     save_monthly_vote,
     save_poll_template,
@@ -64,9 +68,9 @@ from .services import AdminService, BotStateService, PollService
 from .types import PollTemplate
 from .utils import (
     call_with_network_retry,
-    count_games_in_month,
     escape_html,
     format_player_link,
+    monthly_game_schedule,
     normalize_telegram_username,
     rate_limit_check,
     retry_async,
@@ -111,6 +115,8 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="subs", description="Абонементы по дням / добавить"),
         BotCommand(command="pay", description="Изменить баланс / оплата зала"),
         BotCommand(command="restore", description="Восстановить баланс (без кассы)"),
+        BotCommand(command="skip", description="Отмены игр: список или YYYY-MM-DD [ID]"),
+        BotCommand(command="unskip", description="Вернуть игры: YYYY-MM-DD [ID]"),
         BotCommand(command="open_monthly", description="Открыть абонемент: YYYY-MM"),
         BotCommand(
             command="close_monthly", description="Тест: закрыть опрос абонемента"
@@ -753,6 +759,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             "/ball_donate — переключить донат мяча у игрока (reply)\n"
             "/ball_donate [имя] — переключить донат мяча по имени, @username или ID\n"
             "/hall — управление залами и расписанием\n"
+            "/skip — предстоящие отмены игр\n"
+            "/skip YYYY-MM-DD [ID] — отменить игры по дате (МСК)\n"
+            "/unskip YYYY-MM-DD [ID] — убрать отмены на дату\n"
             "/start — включить бота\n"
             "/stop — выключить бота\n\n"
             "<b>Как пользоваться:</b>\n"
@@ -1681,6 +1690,76 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             action_name="reply to poll toggle success",
         )
 
+    @router.message(Command("skip", "unskip"))
+    async def game_skip_handler(message: Message, command: CommandObject) -> None:
+        user = message.from_user
+        admin_service: AdminService = dp.workflow_data["admin_service"]
+        if user is None or not await admin_service.is_admin(bot, user, message.chat.id):
+            return
+
+        async def reply(text: str) -> None:
+            await safe_reply(message, text, action_name=f"reply to /{command.command}")
+
+        today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        args = (command.args or "").split()
+        adding = command.command == "skip"
+        if adding and not args:
+            names = {p["id"]: p["name"] for p in get_poll_templates()}
+            lines = []
+            for day, hall_id in get_game_skips():
+                if day >= today.isoformat():
+                    label = (
+                        "все залы"
+                        if hall_id is None
+                        else f"{names[hall_id]} (ID {hall_id})"
+                    )
+                    lines.append(f"• {day} — {label}")
+            await reply(
+                "📅 Предстоящие отмены (МСК):\n" + ("\n".join(lines) or "Нет отмен.")
+            )
+            return
+
+        try:
+            game_date = date.fromisoformat(args[0])
+            if game_date.isoformat() != args[0] or len(args) > 2:
+                raise ValueError
+            hall_id = int(args[1]) if len(args) == 2 else None
+        except (IndexError, ValueError):
+            await reply(
+                f"❌ Формат: /{command.command} YYYY-MM-DD [ID зала]. Дата по Москве."
+            )
+            return
+        if game_date < today:
+            await reply("❌ Нельзя менять прошедшие даты.")
+            return
+
+        label = "все залы"
+        if hall_id is not None:
+            hall = _get_hall_by_id(hall_id)
+            if hall is None:
+                await reply("❌ Зал не найден. Проверьте ID через /hall.")
+                return
+            label = f"{hall['name']} (ID {hall_id})"
+            if (args[0], None) in get_game_skips():
+                await reply(
+                    f"На {game_date} отменены все игры. Снять все отмены: /unskip {game_date}"
+                )
+                return
+
+        change = add_game_skip if adding else remove_game_skip
+        if not change(args[0], hall_id):
+            await reply("Эта отмена уже записана." if adding else "Такой отмены нет.")
+            return
+
+        await _refresh_hall_scheduler()
+        action = "Исключение добавлено" if adding else "Отмена снята"
+        text = f"✅ {action}: {game_date} (МСК) — {label}."
+        monthly = get_monthly_game_by_target_month(game_date.strftime("%Y-%m"))
+        if monthly and monthly["status"] == "closed":
+            text += "\n⚠️ Абонемент уже рассчитан. Списания не изменены."
+        text += "\nУже открытые опросы не меняются."
+        await reply(text)
+
     @router.message(Command("hall"))
     async def hall_handler(message: Message, state: FSMContext) -> None:
         """Единая команда управления залами."""
@@ -2325,8 +2404,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
     async def _handle_hall_payment(message: Message, user: User) -> None:
         """Обработка команды /pay Оплата зала."""
-        current_month = datetime.now().strftime("%Y-%m")
+        current_month = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%Y-%m")
         unpaid = get_unpaid_halls(current_month)
+        skips = get_game_skips()
 
         if not unpaid:
             await safe_reply(
@@ -2343,9 +2423,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             poll_template_id = int(hall["id"])
             hall_name = str(hall.get("name", ""))
             cost_per_game = int(hall.get("cost_per_game", 0) or 0)
-            games_in_month = count_games_in_month(
-                str(hall.get("game_day", "*") or "*"), current_month
-            )
+            games_in_month, _ = monthly_game_schedule(hall, current_month, skips)
+            if not games_in_month:
+                continue
             monthly_rent = cost_per_game * games_in_month
             place = str(hall.get("place", ""))
             label = f"{hall_name}"
@@ -2360,6 +2440,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         fund = get_fund_balance()
         lines.append(f"\n🏦 Касса: <b>{fund} ₽</b>")
+        if not keyboard:
+            await safe_reply(message, "Нет игр к оплате.", action_name="no games to pay")
+            return
         lines.append("\nВыберите зал для оплаты:")
 
         reply_markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -3380,9 +3463,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         poll_name = str(hall["name"])
 
         cost_per_game = int(hall.get("cost_per_game", 0) or 0)
-        games_in_month = count_games_in_month(
-            str(hall.get("game_day", "*") or "*"), month
-        )
+        games_in_month, _ = monthly_game_schedule(hall, month, get_game_skips())
         monthly_rent = cost_per_game * games_in_month
         if monthly_rent <= 0:
             await safe_answer_callback(

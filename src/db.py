@@ -297,10 +297,31 @@ def _create_current_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    _create_game_skips_table(conn)
     _create_indexes(conn)
 
 
+def _create_game_skips_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS game_skips (
+            game_date TEXT NOT NULL,
+            poll_template_id INTEGER REFERENCES poll_templates(id) ON DELETE CASCADE,
+            UNIQUE(game_date, poll_template_id)
+        )
+        """
+    )
+    # SQLite считает NULL различными в составном UNIQUE.
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_game_skips_global
+        ON game_skips(game_date) WHERE poll_template_id IS NULL
+        """
+    )
+
+
 EXPECTED_BUSINESS_TABLES = {
+    "game_skips",
     "poll_templates",
     "poll_subscriptions",
     "transactions",
@@ -311,6 +332,7 @@ EXPECTED_BUSINESS_TABLES = {
 }
 
 EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
+    "game_skips": {"game_date", "poll_template_id"},
     "poll_templates": {
         "id",
         "name",
@@ -403,8 +425,9 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return
 
-    if existing_business_tables != EXPECTED_BUSINESS_TABLES:
-        missing = sorted(EXPECTED_BUSINESS_TABLES - existing_business_tables)
+    # В существующих БД версии 9 таблица исключений может отсутствовать.
+    missing = sorted(EXPECTED_BUSINESS_TABLES - existing_business_tables - {"game_skips"})
+    if missing:
         present = sorted(existing_business_tables)
         raise sqlite3.DatabaseError(
             "Incompatible DB schema: partial business schema detected; "
@@ -422,6 +445,7 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Применяет совместимые миграции поверх предыдущей актуальной схемы."""
+    _create_game_skips_table(conn)
     _ensure_column(
         conn,
         "players",
@@ -863,6 +887,48 @@ def ensure_player(
             conn.commit()
     except sqlite3.Error:
         logging.exception(f"❌ Ошибка при регистрации/обновлении игрока {user_id}")
+
+
+def add_game_skip(game_date: str, hall_id: int | None = None) -> bool:
+    """Исключает игру на дату YYYY-MM-DD по Москве для зала или всех залов."""
+    init_db()
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO game_skips (game_date, poll_template_id) VALUES (?, ?)
+            ON CONFLICT DO NOTHING
+            """,
+            (game_date, hall_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def remove_game_skip(game_date: str, hall_id: int | None = None) -> bool:
+    """Удаляет исключение для зала или все исключения на дату, если зал не указан."""
+    init_db()
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM game_skips
+            WHERE game_date = ? AND (? IS NULL OR poll_template_id = ?)
+            """,
+            (game_date, hall_id, hall_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_game_skips() -> list[tuple[str, int | None]]:
+    """Возвращает исключения по дате и ID зала, сначала общие для каждой даты."""
+    init_db()
+    with _connect() as conn:
+        return conn.execute(
+            """
+            SELECT game_date, poll_template_id FROM game_skips
+            ORDER BY game_date, poll_template_id
+            """
+        ).fetchall()
 
 
 def get_poll_templates() -> list[PollTemplate]:

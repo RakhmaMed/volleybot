@@ -16,15 +16,39 @@ from apscheduler.triggers.date import DateTrigger
 from .db import (
     cleanup_old_backups,
     clear_paid_poll_subscriptions,
+    get_game_skips,
     get_open_game_by_template_id,
     get_open_monthly_game,
     get_poll_templates,
 )
 from .services import BotStateService, PollService
 from .types import PollTemplate
+from .utils import is_game_skipped
 
 MONTHLY_MISFIRE_GRACE_SECONDS = 60 * 60
 MONTHLY_RECONCILIATION_JOB_ID = "monthly_subs_reconcile"
+
+
+def _upcoming_game_is_skipped(poll_template_id: int) -> bool:
+    skips = get_game_skips()
+    if not skips:
+        return False
+
+    # Опрос может открываться за несколько дней до игры.
+    for poll in get_poll_templates():
+        if poll.get("id") != poll_template_id:
+            continue
+        trigger = CronTrigger(
+            day_of_week=poll.get("game_day", "*"),
+            hour=poll.get("game_hour_utc", 0),
+            minute=poll.get("game_minute_utc", 0),
+            timezone="UTC",
+        )
+        game = trigger.get_next_fire_time(None, datetime.now(ZoneInfo("UTC")))
+        if game is not None:
+            game_date = game.astimezone(ZoneInfo("Europe/Moscow")).date()
+            return is_game_skipped(game_date, poll_template_id, skips)
+    return False
 
 
 def create_poll_job(
@@ -69,6 +93,8 @@ def create_poll_job(
                 logging.warning(
                     "⚠️ poll_template_id не задан для regular poll job, открытие пропущено"
                 )
+                return
+            if _upcoming_game_is_skipped(poll_template_id):
                 return
             new_chat_id = await poll_service.open_regular_poll(
                 bot,
@@ -487,6 +513,8 @@ def _schedule_monthly_subscription_poll(
         logging.info("ℹ️ Платные опросы не найдены, месячный опрос не запланирован")
         return
 
+    skips = get_game_skips()
+
     def month_bounds(base: datetime) -> tuple[datetime, datetime]:
         # Границы считаем в МСК, потому что правило запуска месячного опроса
         # привязано к локальному календарному месяцу игроков.
@@ -518,6 +546,7 @@ def _schedule_monthly_subscription_poll(
         }
         last_game: datetime | None = None
         for poll in paid_polls:
+            hall_id = int(poll.get("id", 0) or 0)
             game_day = str(poll.get("game_day", "*"))
             game_hour_utc = int(poll.get("game_hour_utc", 0) or 0)
             game_minute_utc = int(poll.get("game_minute_utc", 0) or 0)
@@ -533,23 +562,19 @@ def _schedule_monthly_subscription_poll(
                         tzinfo=utc_tz,
                     )
                     dt_moscow = dt_utc.astimezone(moscow_tz)
-                    if month_start_moscow <= dt_moscow < next_month_start_moscow:
-                        if last_game is None or dt_moscow > last_game:
-                            last_game = dt_moscow
+                    if (
+                        month_start_moscow <= dt_moscow < next_month_start_moscow
+                        and (last_game is None or dt_moscow > last_game)
+                        and not is_game_skipped(dt_moscow.date(), hall_id, skips)
+                    ):
+                        last_game = dt_moscow
                 current_date += timedelta(days=1)
         return last_game
 
     month_start, next_month_start = month_bounds(now_moscow)
     last_game = last_game_in_month(month_start, next_month_start)
-    if last_game is None:
-        logging.warning("⚠️ Не удалось найти последнюю игру месяца для платных опросов")
-        return
-
-    # Голосование за абонемент начинается в 22:00 МСК в день последней
-    # платной игры текущего месяца. Если планировщик запустили после этого
-    # момента, ближайшее голосование уже пропущено — планируем следующий месяц.
-    open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
-    if open_moscow <= now_moscow:
+    # Если все игры отменены или время открытия уже прошло, берём следующий месяц.
+    if last_game is None or last_game.replace(hour=22, minute=0) <= now_moscow:
         month_start, next_month_start = month_bounds(next_month_start)
         last_game = last_game_in_month(month_start, next_month_start)
         if last_game is None:
@@ -557,8 +582,8 @@ def _schedule_monthly_subscription_poll(
                 "⚠️ Не удалось найти последнюю игру следующего месяца для платных опросов"
             )
             return
-        open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
 
+    open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
     target_month = next_month_start.strftime("%Y-%m")
 
     # Перед открытием сбрасываем старые платные подписки, на следующий день

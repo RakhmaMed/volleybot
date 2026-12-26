@@ -104,6 +104,45 @@ class TestCreatePollJob:
             True,
         )
 
+    @pytest.mark.parametrize(
+        ("game_day", "game_hour", "skip", "expected_open"),
+        [
+            ("mon", 16, ("2026-04-27", None), False),
+            ("mon", 16, ("2026-04-27", 1), False),
+            ("mon", 16, ("2026-04-27", 2), True),
+            ("mon", 16, ("2026-04-26", None), True),
+            ("sun", 22, ("2026-04-27", 1), False),
+            ("*", 9, ("2026-04-27", None), False),
+            ("*", 16, ("2026-04-26", 1), False),
+        ],
+    )
+    async def test_regular_job_checks_game_date_at_opening(
+        self, monkeypatch, game_day, game_hour, skip, expected_open
+    ):
+        monkeypatch.setattr(
+            FixedDatetime, "fixed_now_utc", datetime(2026, 4, 26, 10, tzinfo=ZoneInfo("UTC"))
+        )
+        monkeypatch.setattr("src.scheduler.datetime", FixedDatetime)
+        template = _paid_monthly_poll_templates()[0]
+        template.update(game_day=game_day, game_hour_utc=game_hour)
+        service = PollService()
+        service.open_regular_poll = AsyncMock(return_value=-123)
+        scheduler = AsyncIOScheduler(timezone="UTC")
+        with (
+            patch("src.scheduler.get_poll_templates", return_value=[template]),
+            patch("src.scheduler.get_game_skips", return_value=[]) as skips,
+        ):
+            state = BotStateService(default_chat_id=-123)
+            setup_scheduler(scheduler, MagicMock(), state, service)
+            job = scheduler.get_job("poll_open_1")
+            skips.return_value = [skip]
+            await job.func()
+            assert service.open_regular_poll.await_count == int(expected_open)
+
+            skips.return_value = []
+            await job.func()
+            assert service.open_regular_poll.await_count == int(expected_open) + 1
+
     async def test_create_poll_job_updates_chat_id_on_migration(self):
         """Тест обновления chat_id при миграции группы."""
         bot = MagicMock()
@@ -178,6 +217,74 @@ class TestCreateClosePollJob:
 
 class TestSetupScheduler:
     """Тесты для функции setup_scheduler."""
+
+    @pytest.mark.parametrize(
+        ("skips", "expected_day"),
+        [
+            ([("2026-04-28", 1)], 24),
+            ([("2026-04-28", 2)], 28),
+            ([("2026-04-28", None), ("2026-04-24", 2)], 21),
+        ],
+    )
+    def test_monthly_jobs_follow_last_unskipped_paid_game(
+        self, monkeypatch, skips, expected_day
+    ):
+        monkeypatch.setattr(
+            FixedDatetime, "fixed_now_utc", datetime(2026, 4, 1, tzinfo=ZoneInfo("UTC"))
+        )
+        monkeypatch.setattr("src.scheduler.datetime", FixedDatetime)
+        templates = _paid_monthly_poll_templates()
+        templates[0]["game_hour_utc"] = 22  # Понедельник UTC — вторник в Москве.
+        scheduler = AsyncIOScheduler(timezone="UTC")
+        with (
+            patch("src.scheduler.get_poll_templates", return_value=templates),
+            patch("src.scheduler.get_game_skips", return_value=skips),
+        ):
+            setup_scheduler(scheduler, MagicMock(), MagicMock(), PollService())
+
+        for name, day, hour, minute in [
+            ("clear", expected_day, 18, 59),
+            ("open", expected_day, 19, 0),
+            ("reminder", expected_day + 1, 15, 0),
+            ("close", expected_day + 1, 19, 0),
+        ]:
+            job = scheduler.get_job(f"monthly_subs_{name}")
+            assert job.trigger.run_date == datetime(
+                2026, 4, day, hour, minute, tzinfo=ZoneInfo("UTC")
+            )
+
+    @pytest.mark.asyncio
+    async def test_skip_does_not_cancel_active_poll_jobs(self, monkeypatch):
+        init_db()
+        _create_open_monthly_game()
+        monkeypatch.setattr(
+            FixedDatetime, "fixed_now_utc", datetime(2026, 4, 28, 12, tzinfo=ZoneInfo("UTC"))
+        )
+        monkeypatch.setattr("src.scheduler.datetime", FixedDatetime)
+        scheduler = AsyncIOScheduler(timezone="UTC")
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        state = BotStateService(default_chat_id=-123)
+        service = PollService()
+        service.close_poll = AsyncMock()
+        template = _paid_monthly_poll_templates()[0]
+        template["game_day"] = "tue"
+        with (
+            patch("src.scheduler.get_game_skips", return_value=[("2026-04-28", None)]),
+            patch("src.scheduler.get_poll_templates", return_value=[template]),
+            patch(
+                "src.scheduler.get_open_game_by_template_id",
+                return_value={"poll_id": "regular"},
+            ),
+        ):
+            setup_scheduler(scheduler, bot, state, service)
+            await scheduler.get_job("monthly_subs_reminder").func()
+            await scheduler.get_job("monthly_subs_close").func()
+            await scheduler.get_job("poll_close_1").func()
+
+        bot.send_message.assert_awaited_once()
+        service.close_poll.assert_any_await(bot, "monthly-test")
+        service.close_poll.assert_any_await(bot, "regular")
 
     def test_setup_scheduler_with_valid_templates(self, temp_db):
         """Тест настройки планировщика с шаблонами из БД."""

@@ -63,6 +63,7 @@ class HallBreakdown:
     monthly_rent: int
     num_subs: int
     per_person: int  # Единая цена абонемента за 1 зал, 0 если нет подписчиков
+    skipped_dates: tuple[str, ...] = ()
 
 
 @dataclass
