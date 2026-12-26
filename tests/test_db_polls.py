@@ -153,7 +153,7 @@ class TestDBPolls:
             assert "is_guest" in player_columns
             assert "is_guest" in participant_columns
             assert "guest_free_reason" in participant_columns
-            assert user_version == 9
+            assert user_version == 10
 
     def test_save_game_participants_persists_guest_fields(self, temp_db):
         init_db()

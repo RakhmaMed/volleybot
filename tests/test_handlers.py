@@ -1718,24 +1718,24 @@ class TestMonthlyAndStatsHandlers:
             await dp.feed_update(bot, Update(update_id=1, message=message))
 
         with patch("src.handlers.refresh_scheduler") as refresh:
-            await send("/skip 2099-01-01", regular_user)
-            await send("/skip 2099-02-30")
-            await send("/skip 2099-01-01 9999")
-            await send("/skip 2000-01-01")
+            await send("/cancel_game 2099-01-01", regular_user)
+            await send("/cancel_game 2099-02-30")
+            await send("/cancel_game 2099-01-01 9999")
+            await send("/cancel_game 2000-01-01")
             assert get_game_skips() == []
             with patch(
                 "src.handlers.get_monthly_game_by_target_month",
                 return_value={"status": "closed"},
             ):
-                await send(f"/skip 2099-01-01 {hall_id}")
+                await send(f"/cancel_game 2099-01-01 {hall_id}")
             assert "Списания не изменены" in bot.call_args.args[0].text
             assert get_game_skips() == [("2099-01-01", hall_id)]
-            await send("/skip")
+            await send("/cancel_game")
             assert "2099-01-01 — Академия" in bot.call_args.args[0].text
             await send(f"/unskip 2099-01-01 {hall_id}")
             assert get_game_skips() == []
-            await send("/skip 2099-01-01")
-            await send("/skip 2099-01-01")
+            await send("/cancel_game 2099-01-01")
+            await send("/cancel_game 2099-01-01")
             assert get_game_skips() == [("2099-01-01", None)]
             await send("/unskip 2099-01-01")
             assert get_game_skips() == []

@@ -55,6 +55,7 @@ from ..db import (
     save_state,
     update_game_info_message,
     update_game_last_info_text,
+    update_player_and_transaction_atomic,
     update_player_balance,
 )
 from ..poll import PollData, PollRoster, VoterInfo, build_regular_poll_roster
@@ -1255,7 +1256,7 @@ class PollService:
         )
         self._update_tasks[poll_message.poll.id] = None
         self.persist_state()
-        # /skip мог прийти, пока Telegram создавал опрос и сообщение с составом.
+        # /cancel_game мог прийти, пока Telegram создавал опрос и сообщение с составом.
         if await self._cancel_if_skipped(bot, self._poll_data[poll_message.poll.id]):
             return chat_id
 
@@ -1495,7 +1496,7 @@ class PollService:
         if await self._cancel_if_skipped(bot, data):
             return
         await self._stop_telegram_poll(bot, data.chat_id, data.poll_msg_id)
-        # Пока Telegram отвечал, /skip мог убрать опрос из активных.
+        # Пока Telegram отвечал, /cancel_game мог убрать опрос из активных.
         if self.get_poll_data(poll_id) is not data or data.status != "open":
             return
 
@@ -1796,20 +1797,30 @@ class PollService:
     ) -> list[dict[str, Any]]:
         """Применяет списания к БД и возвращает список данных для отчёта."""
         charged: list[dict[str, Any]] = []
+        halls = {hall.name: hall for hall in result.paid_polls}
         for charge in result.subscriber_charges:
             ensure_player(charge.user_id)
             player_data = get_player_balance(charge.user_id)
             old_balance = player_data.get("balance", 0) if player_data else 0
 
-            update_player_balance(charge.user_id, -charge.total)
-            new_balance = old_balance - charge.total
-
+            # Фиксируем состав комбо и знаменатель расчёта до последующих отмен.
+            snapshot = {
+                str(halls[name].poll_template_id): {
+                    "games": halls[name].games_in_month,
+                    "excluded": halls[name].skipped_dates,
+                }
+                for name in charge.halls
+            }
             halls_str = ", ".join(charge.halls)
-            add_transaction(
+            if not update_player_and_transaction_atomic(
                 charge.user_id,
                 -charge.total,
                 f"Абонемент: {halls_str} ({month})",
-            )
+                subscription_json=json.dumps(snapshot),
+            ):
+                logger.error("Не удалось записать абонемент игрока %s", charge.user_id)
+                continue
+            new_balance = old_balance - charge.total
 
             player_name = ""
             if player_data:

@@ -50,6 +50,15 @@ class PollCreationSpec:
     game_date: str | None = None  # Дата игры в Москве (YYYY-MM-DD)
 
 
+@dataclass(frozen=True)
+class GameRefund:
+    poll_id: str
+    player_id: int
+    amount: int
+    subscription_id: int | None = None  # Транзакция исходного списания за абонемент
+    previously_returned: int = 0
+
+
 # ── Результаты расчёта абонемента ────────────────────────────────────────────
 
 

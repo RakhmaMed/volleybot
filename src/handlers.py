@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import sqlite3
 from datetime import date, datetime, timezone
 from typing import Never
 from zoneinfo import ZoneInfo
@@ -49,10 +51,12 @@ from .db import (
     get_players_with_balance,
     get_poll_stats,
     get_poll_templates,
+    get_regular_games_for_date,
     get_stats_summary,
     get_unpaid_halls,
     load_state,
     record_hall_payment_atomic,
+    refund_closed_games_atomic,
     remove_game_skip,
     rename_player,
     save_monthly_vote,
@@ -65,6 +69,7 @@ from .db import (
 )
 from .scheduler import refresh_scheduler
 from .services import AdminService, BotStateService, PollService
+from .services.game_cancellation import CancellationPlan, plan_cancellation
 from .types import PollTemplate
 from .utils import (
     call_with_network_retry,
@@ -115,7 +120,7 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="subs", description="Абонементы по дням / добавить"),
         BotCommand(command="pay", description="Изменить баланс / оплата зала"),
         BotCommand(command="restore", description="Восстановить баланс (без кассы)"),
-        BotCommand(command="skip", description="Отмены игр: список или YYYY-MM-DD [ID]"),
+        BotCommand(command="cancel_game", description="Отмены и возвраты: YYYY-MM-DD [ID]"),
         BotCommand(command="unskip", description="Вернуть игры: YYYY-MM-DD [ID]"),
         BotCommand(command="open_monthly", description="Открыть абонемент: YYYY-MM"),
         BotCommand(
@@ -759,8 +764,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             "/ball_donate — переключить донат мяча у игрока (reply)\n"
             "/ball_donate [имя] — переключить донат мяча по имени, @username или ID\n"
             "/hall — управление залами и расписанием\n"
-            "/skip — предстоящие отмены игр\n"
-            "/skip YYYY-MM-DD [ID] — отменить игры по дате (МСК)\n"
+            "/cancel_game — предстоящие отмены игр\n"
+            "/cancel_game YYYY-MM-DD [ID] — отменить игры (МСК), для закрытых — подтвердить возврат\n"
             "/unskip YYYY-MM-DD [ID] — убрать отмены на дату\n"
             "/start — включить бота\n"
             "/stop — выключить бота\n\n"
@@ -1690,8 +1695,13 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             action_name="reply to poll toggle success",
         )
 
-    @router.message(Command("skip", "unskip"))
-    async def game_skip_handler(message: Message, command: CommandObject) -> None:
+    def _refund_token(plan: CancellationPlan, chat_id: int, user_id: int) -> str:
+        # Кнопка действует только для автора и неизменившегося расчёта.
+        payload = repr((plan, chat_id, user_id)).encode()
+        return hashlib.blake2s(payload, digest_size=8).hexdigest()
+
+    @router.message(Command("cancel_game", "unskip"))
+    async def cancel_game_handler(message: Message, command: CommandObject) -> None:
         user = message.from_user
         admin_service: AdminService = dp.workflow_data["admin_service"]
         if user is None or not await admin_service.is_admin(bot, user, message.chat.id):
@@ -1702,7 +1712,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         today = datetime.now(ZoneInfo("Europe/Moscow")).date()
         args = (command.args or "").split()
-        adding = command.command == "skip"
+        adding = command.command == "cancel_game"
         if adding and not args:
             names = {p["id"]: p["name"] for p in get_poll_templates()}
             lines = []
@@ -1729,8 +1739,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 f"❌ Формат: /{command.command} YYYY-MM-DD [ID зала]. Дата по Москве."
             )
             return
-        if game_date < today:
-            await reply("❌ Нельзя менять прошедшие даты.")
+        if game_date < today and not adding:
+            await reply("❌ Нельзя восстановить прошедшую игру через /unskip.")
             return
 
         label = "все залы"
@@ -1740,11 +1750,40 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 await reply("❌ Зал не найден. Проверьте ID через /hall.")
                 return
             label = f"{hall['name']} (ID {hall_id})"
-            if (args[0], None) in get_game_skips():
-                await reply(
-                    f"На {game_date} отменены все игры. Снять все отмены: /unskip {game_date}"
+
+        if adding:
+            plan = plan_cancellation(args[0], hall_id)
+            if plan is not None:
+                token = _refund_token(plan, message.chat.id, user.id)
+                keyboard = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="Отменить и зачислить",
+                                callback_data=f"cancel_game:{game_date}:{hall_id or 0}:{token}",
+                            )
+                        ]
+                    ]
+                )
+                await safe_reply(
+                    message,
+                    f"⚠️ Подтвердите отмену: {label}.\n{plan.summary()}\n"
+                    "Без подтверждения возврата нет. Если уже вернули деньги вручную, не нажимайте кнопку.",
+                    reply_markup=keyboard,
+                    action_name="preview closed game refunds",
                 )
                 return
+            if game_date < today and not get_regular_games_for_date(args[0], hall_id):
+                await reply(
+                    "На эту дату игр не найдено или они уже отменены. Балансы не изменены."
+                )
+                return
+
+        if hall_id is not None and (args[0], None) in get_game_skips():
+            await reply(
+                f"На {game_date} отменены все игры. Снять все отмены: /unskip {game_date}"
+            )
+            return
 
         change = add_game_skip if adding else remove_game_skip
         if not change(args[0], hall_id):
@@ -1765,6 +1804,62 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         else:
             text += "\nУже остановленные опросы не открываются заново."
         await reply(text)
+
+    @router.callback_query(lambda c: c.data and c.data.startswith("cancel_game:"))
+    async def confirm_game_refund(callback: CallbackQuery) -> None:
+        message = callback.message
+        if not isinstance(message, Message) or not callback.data:
+            return
+
+        async def reject(text: str) -> None:
+            await safe_answer_callback(
+                callback, text=text, show_alert=True, action_name="reject game refund"
+            )
+
+        admin_service: AdminService = dp.workflow_data["admin_service"]
+        user = callback.from_user
+        if not await admin_service.is_admin(bot, user, message.chat.id):
+            await reject("Недостаточно прав.")
+            return
+        try:
+            _, day, raw_id, token = callback.data.split(":")
+            hall_id = int(raw_id) or None
+            if day != date.fromisoformat(day).isoformat() or not raw_id.isdecimal():
+                raise ValueError
+        except ValueError:
+            await reject("Некорректная команда.")
+            return
+
+        plan = plan_cancellation(day, hall_id)
+        if plan is None or token != _refund_token(plan, message.chat.id, user.id):
+            await reject(
+                "Расчёт устарел или создан другим администратором. Повторите /cancel_game."
+            )
+            return
+        if not create_backup("cancel_game"):
+            await reject("Не удалось создать резервную копию. Балансы не изменены.")
+            return
+        try:
+            refund_closed_games_atomic(
+                day, hall_id, tuple(pid for pid, _ in plan.games), plan.refunds
+            )
+        except (sqlite3.Error, ValueError):
+            logging.getLogger(__name__).exception("Ошибка возврата за игры %s", day)
+            await reject("Не удалось выполнить отмену. Балансы не изменены.")
+            return
+
+        await _refresh_hall_scheduler()
+        poll_service: PollService = dp.workflow_data["poll_service"]
+        notes = await poll_service.cancel_skipped_games(bot, day, hall_id)
+        await safe_answer_callback(
+            callback, text="Отмена выполнена", action_name="confirm game refund"
+        )
+        await safe_edit_message_text(
+            message,
+            "\n".join(["✅ Игры отменены.", plan.summary(), *notes]),
+            reply_markup=None,
+            action_name="show refund results",
+        )
 
     @router.message(Command("hall"))
     async def hall_handler(message: Message, state: FSMContext) -> None:

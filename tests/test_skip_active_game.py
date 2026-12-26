@@ -108,7 +108,7 @@ async def test_skip_active_poll_before_closing(bot, service, command):
     update = service._update_tasks["Академия"]
     service.persist_state()
 
-    reply = await command(f"/skip {GAME_DAY} {hall_id}")
+    reply = await command(f"/cancel_game {GAME_DAY} {hall_id}")
     assert "Отменено игр без списания: 1" in reply
     with pytest.raises(asyncio.CancelledError):
         await update
@@ -128,7 +128,7 @@ async def test_skip_active_poll_before_closing(bot, service, command):
     assert "02.01.2099 в 19:00 МСК" in notification["text"]
     assert "не списаны" in notification["text"]
 
-    await command(f"/skip {GAME_DAY} {hall_id}")
+    await command(f"/cancel_game {GAME_DAY} {hall_id}")
     await command(f"/unskip {GAME_DAY} {hall_id}")
     service.load_persisted_state()
     await create_close_poll_job(bot, service, poll_template_id=hall_id)()
@@ -144,7 +144,7 @@ async def test_global_skip_matches_moscow_date_not_opening_day(bot, service, com
     _game("Вечерняя")
     _game("Следующая неделя", day="2099-01-09")
     service.load_persisted_state()
-    await command(f"/skip {GAME_DAY}")
+    await command(f"/cancel_game {GAME_DAY}")
     assert db.get_game("Ночная")["status"] == "cancelled"
     assert db.get_game("Вечерняя")["status"] == "cancelled"
     assert db.get_game("Следующая неделя")["status"] == "open"
@@ -163,7 +163,7 @@ async def test_skip_after_close_warns_without_refund(bot, service, command):
     await service.close_poll(bot, "Академия")
     assert db.get_player_balance(42)["balance"] == -150
     bot.reset_mock()
-    reply = await command(f"/skip {GAME_DAY}")
+    reply = await command(f"/cancel_game {GAME_DAY}")
     assert "Академия" in reply and "возврата нет" in reply
     assert db.get_game("Академия")["status"] == "closed"
     assert db.get_player_balance(42)["balance"] == -150
@@ -178,7 +178,7 @@ async def test_telegram_failure_cannot_reactivate_cancelled_game(bot, service, c
     bot.stop_poll.side_effect = TelegramBadRequest(
         method=StopPoll(chat_id=CHAT_ID, message_id=10), message="not enough rights"
     )
-    reply = await command(f"/skip {GAME_DAY}")
+    reply = await command(f"/cancel_game {GAME_DAY}")
     assert "проверьте остановку" in reply
     assert db.get_game("Академия")["status"] == "cancelled"
     bot.delete_message.assert_awaited_once()
@@ -208,7 +208,7 @@ async def test_skip_while_poll_is_being_published(bot, service, command):
     )
 
     async def send_poll(**kwargs):
-        await command(f"/skip {GAME_DAY}")
+        await command(f"/cancel_game {GAME_DAY}")
         return MagicMock(message_id=12, poll=MagicMock(id="publishing"))
 
     bot.send_poll.side_effect = send_poll
@@ -228,7 +228,7 @@ async def test_skip_during_telegram_stop_prevents_charge(bot, service, command):
 
     async def stop(**kwargs):
         bot.stop_poll.side_effect = None
-        await command(f"/skip {GAME_DAY}")
+        await command(f"/cancel_game {GAME_DAY}")
         return True
 
     bot.stop_poll.side_effect = stop

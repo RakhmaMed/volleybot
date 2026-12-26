@@ -13,14 +13,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .types import PollTemplate
+from .types import GameRefund, PollTemplate
 from .utils import next_game_moscow, normalize_telegram_username
 
 # Ключи хранения в kv_store
 BOT_STATE_KEY = "bot_state"
 POLL_STATE_KEY = "poll_state"
 FUND_BALANCE_KEY = "fund_balance"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 BACKUP_RETENTION_DAYS = 10
 
 
@@ -211,6 +211,9 @@ def _create_current_schema(conn: sqlite3.Connection) -> None:
             player_id INTEGER NOT NULL,
             amount INTEGER NOT NULL,
             description TEXT,
+            subscription_json TEXT,
+            refund_poll_id TEXT,
+            refund_subscription_id INTEGER,
             poll_template_id INTEGER,
             poll_name_snapshot TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -356,6 +359,9 @@ EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
         "player_id",
         "amount",
         "description",
+        "subscription_json",
+        "refund_poll_id",
+        "refund_subscription_id",
         "poll_template_id",
         "poll_name_snapshot",
         "created_at",
@@ -446,6 +452,18 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Применяет совместимые миграции поверх предыдущей актуальной схемы."""
     _create_game_skips_table(conn)
+    for column, sql_type in (
+        ("subscription_json", "TEXT"),
+        ("refund_poll_id", "TEXT"),
+        ("refund_subscription_id", "INTEGER"),
+    ):
+        _ensure_column(
+            conn,
+            "transactions",
+            column,
+            f"ALTER TABLE transactions ADD COLUMN {column} {sql_type}",
+        )
+    _create_refund_index(conn)
     _ensure_column(
         conn,
         "players",
@@ -500,8 +518,18 @@ def _validate_schema_strict(conn: sqlite3.Connection) -> list[str]:
     return mismatches
 
 
+def _create_refund_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_refund
+        ON transactions(refund_poll_id, player_id) WHERE refund_poll_id IS NOT NULL
+        """
+    )
+
+
 def _create_indexes(conn: sqlite3.Connection) -> None:
     """Создаёт индексы для актуальной схемы."""
+    _create_refund_index(conn)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_poll_subscriptions_user_id ON poll_subscriptions(user_id)"
     )
@@ -1312,11 +1340,13 @@ def update_player_and_transaction_atomic(
     description: str,
     poll_template_id: int | None = None,
     poll_name_snapshot: str | None = None,
+    *,
+    subscription_json: str | None = None,
 ) -> bool:
     """
     Атомарно изменяет баланс игрока и добавляет транзакцию (без изменения кассы).
 
-    Используется для восстановления баланса (/restore), где касса не меняется.
+    Используется для восстановления баланса и списаний за абонемент.
 
     Args:
         player_id: ID игрока
@@ -1324,6 +1354,7 @@ def update_player_and_transaction_atomic(
         description: Описание транзакции
         poll_template_id: ID шаблона опроса (необязательно)
         poll_name_snapshot: Историческое имя зала (необязательно)
+        subscription_json: Залы и оплаченные игры из исходного расчёта абонемента.
 
     Returns:
         True если все операции успешны, иначе False
@@ -1338,17 +1369,24 @@ def update_player_and_transaction_atomic(
             )
             if cursor.rowcount == 0:
                 conn.rollback()
-                logging.warning(f"⚠️ Игрок {player_id} не найден для восстановления баланса")
+                logging.warning(f"⚠️ Игрок {player_id} не найден для изменения баланса")
                 return False
 
             # 2. Добавить транзакцию (касса НЕ меняется)
             conn.execute(
                 """
                 INSERT INTO transactions (
-                    player_id, amount, description, poll_template_id, poll_name_snapshot
-                ) VALUES (?, ?, ?, ?, ?)
+                    player_id, amount, description, poll_template_id, poll_name_snapshot, subscription_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (player_id, amount, description, poll_template_id, poll_name_snapshot),
+                (
+                    player_id,
+                    amount,
+                    description,
+                    poll_template_id,
+                    poll_name_snapshot,
+                    subscription_json,
+                ),
             )
 
             conn.commit()
@@ -1820,6 +1858,97 @@ def get_regular_games_for_date(
     return games
 
 
+def get_cancellation_charges(
+    poll_id: str, hall_id: int | None, month: str
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """Фактические списания и уже сделанные возвраты по этому залу."""
+    with _connect() as conn:
+        conn.row_factory = sqlite3.Row
+        participants = conn.execute(
+            """SELECT player_id, charged_amount, charge_source, is_subscriber
+               FROM game_participants WHERE game_poll_id = ? ORDER BY player_id""",
+            (poll_id,),
+        ).fetchall()
+        subscriptions = conn.execute(
+            """
+            SELECT t.id, t.player_id, -t.amount AS paid, t.description, t.subscription_json,
+                   COUNT(r.id) AS previous_games, COALESCE(SUM(r.amount), 0) AS returned
+            FROM transactions t LEFT JOIN transactions r
+              ON r.refund_subscription_id = t.id AND r.poll_template_id IS ?
+            WHERE t.amount < 0 AND t.description LIKE ?
+            GROUP BY t.id ORDER BY t.id
+            """,
+            (hall_id, f"Абонемент: % ({month})"),
+        ).fetchall()
+    return participants, subscriptions
+
+
+def refund_closed_games_atomic(
+    game_date: str,
+    hall_id: int | None,
+    poll_ids: tuple[str, ...],
+    refunds: tuple[GameRefund, ...],
+) -> None:
+    """Отмена и зачисления неразделимы. Не трогаем кассу и проведённую аренду."""
+    with _connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        games = {}
+        for poll_id in poll_ids:
+            row = conn.execute(
+                """
+                UPDATE games SET status = 'cancelled', game_date = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE poll_id = ? AND kind = 'regular' AND status = 'closed'
+                  AND (game_date IS NULL OR game_date = ?)
+                  AND (? IS NULL OR poll_template_id = ?)
+                RETURNING poll_template_id, poll_name_snapshot
+                """,
+                (game_date, poll_id, game_date, hall_id, hall_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Игра уже отменена или изменилась")
+            games[poll_id] = row
+
+        for refund in refunds:
+            template_id, name = games[refund.poll_id]
+            kind = "абонемент" if refund.subscription_id is not None else "разовая игра"
+            if refund.amount <= 0:
+                raise ValueError("Некорректная сумма возврата")
+            if refund.subscription_id is not None:
+                # Другая отмена могла изменить округление с момента предварительного расчёта.
+                returned = conn.execute(
+                    """SELECT COALESCE(SUM(amount), 0) FROM transactions
+                       WHERE refund_subscription_id = ? AND poll_template_id IS ?""",
+                    (refund.subscription_id, template_id),
+                ).fetchone()[0]
+                if returned != refund.previously_returned:
+                    raise ValueError("Сумма предыдущих возвратов изменилась")
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    player_id, amount, description, poll_template_id, poll_name_snapshot,
+                    refund_poll_id, refund_subscription_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    refund.player_id,
+                    refund.amount,
+                    f"Возврат: {name} ({game_date}), {kind}",
+                    template_id,
+                    name,
+                    refund.poll_id,
+                    refund.subscription_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE players SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (refund.amount, refund.player_id),
+            )
+        conn.execute(
+            "INSERT INTO game_skips (game_date, poll_template_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (game_date, hall_id),
+        )
+
+
 def get_open_game_by_template_id(poll_template_id: int) -> dict[str, Any] | None:
     """Возвращает открытую regular-игру по шаблону."""
     try:
@@ -2166,9 +2295,9 @@ def get_stats_summary(month: str | None = None) -> dict[str, Any]:
                 hall_params = [start, end]
 
             payments_row = conn.execute(
-                f"SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions {transactions_filter} AND amount > 0"
+                f"SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions {transactions_filter} AND amount > 0 AND refund_poll_id IS NULL"
                 if transactions_filter
-                else "SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions WHERE amount > 0",
+                else "SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions WHERE amount > 0 AND refund_poll_id IS NULL",
                 tx_params,
             ).fetchone()
             hall_row = conn.execute(
