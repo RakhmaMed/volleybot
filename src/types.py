@@ -47,6 +47,7 @@ class PollCreationSpec:
     cost_snapshot: int = 0
     cost_per_game_snapshot: int = 0
     target_month_snapshot: str | None = None
+    game_date: str | None = None  # Дата игры в Москве (YYYY-MM-DD)
 
 
 # ── Результаты расчёта абонемента ────────────────────────────────────────────

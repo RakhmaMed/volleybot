@@ -23,7 +23,7 @@ from .db import (
 )
 from .services import BotStateService, PollService
 from .types import PollTemplate
-from .utils import is_game_skipped
+from .utils import is_game_skipped, next_game_moscow
 
 MONTHLY_MISFIRE_GRACE_SECONDS = 60 * 60
 MONTHLY_RECONCILIATION_JOB_ID = "monthly_subs_reconcile"
@@ -38,16 +38,8 @@ def _upcoming_game_is_skipped(poll_template_id: int) -> bool:
     for poll in get_poll_templates():
         if poll.get("id") != poll_template_id:
             continue
-        trigger = CronTrigger(
-            day_of_week=poll.get("game_day", "*"),
-            hour=poll.get("game_hour_utc", 0),
-            minute=poll.get("game_minute_utc", 0),
-            timezone="UTC",
-        )
-        game = trigger.get_next_fire_time(None, datetime.now(ZoneInfo("UTC")))
-        if game is not None:
-            game_date = game.astimezone(ZoneInfo("Europe/Moscow")).date()
-            return is_game_skipped(game_date, poll_template_id, skips)
+        game = next_game_moscow(poll, datetime.now(ZoneInfo("UTC")))
+        return is_game_skipped(game.date(), poll_template_id, skips)
     return False
 
 

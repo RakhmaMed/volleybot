@@ -81,6 +81,7 @@ class PollData(BaseModel):
     poll_name_snapshot: str = Field(default="", description="Имя опроса в момент создания")
     question_snapshot: str = Field(default="", description="Текст вопроса")
     opened_at: str = Field(default="", description="Время открытия")
+    game_date: str | None = Field(default=None, description="Дата игры по Москве")
     chat_id: int = Field(..., description="ID чата")
     poll_msg_id: int = Field(..., description="ID сообщения с опросом")
     info_msg_id: int | None = Field(

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from asyncio import Task
-from datetime import datetime, timezone
+from datetime import UTC, date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -46,6 +46,7 @@ from ..db import (
     get_player_balance,
     get_player_info,
     get_poll_templates,
+    get_regular_games_for_date,
     get_single_game_income_stats,
     load_monthly_votes,
     load_state,
@@ -69,11 +70,15 @@ from ..utils import (
     escape_html,
     format_player_link,
     get_next_month_str,
+    is_game_skipped,
     monthly_game_schedule,
+    next_game_moscow,
     normalize_telegram_username,
     retry_async,
     save_error_dump,
 )
+
+logger = logging.getLogger(__name__)
 
 # ── Константы бюджетного расчёта абонемента ──────────────────────────────────
 AVG_SINGLES_PER_GAME = 7  # Среднее кол-во разовых игроков за игру
@@ -476,6 +481,7 @@ class PollService:
             subs=tuple(int(user_id) for user_id in template.get("subs", []) or []),
             option_poll_names=(),
             poll_template_id=poll_template_id,
+            game_date=next_game_moscow(template, datetime.now(UTC)).date().isoformat(),
             place_snapshot=str(template.get("place") or ""),
             cost_snapshot=int(template.get("cost", 0) or 0),
             cost_per_game_snapshot=int(template.get("cost_per_game", 0) or 0),
@@ -633,7 +639,22 @@ class PollService:
                         # не придумаем более чистую стратегию хранения/восстановления subs.
                         restored_subs = template_subs
                     restored_opened_at = str(row.get("opened_at") or "")
+                    game_date = row.get("game_date")
+                    if (
+                        poll_kind == "regular"
+                        and not game_date
+                        and template_id in templates_by_id
+                    ):
+                        game_date = (
+                            next_game_moscow(
+                                templates_by_id[template_id],
+                                datetime.fromisoformat(restored_opened_at),
+                            )
+                            .date()
+                            .isoformat()
+                        )
                     restored = PollData(
+                        game_date=game_date,
                         kind=poll_kind,
                         status=str(row.get("status") or "open"),
                         poll_template_id=row.get("poll_template_id"),
@@ -696,6 +717,9 @@ class PollService:
 
         for poll_id, data in stored.items():
             try:
+                game = get_game(poll_id)
+                if game and game["status"] != "open":
+                    continue
                 restored = PollData(**data)
                 if restored.kind == "regular":
                     restored.yes_voters = self._normalize_voter_timestamps(
@@ -1179,6 +1203,7 @@ class PollService:
             poll_message_id=poll_message.message_id,
             info_message_id=info_message.message_id if info_message else None,
             opened_at=opened_at,
+            game_date=spec.game_date,
             place_snapshot=spec.place_snapshot,
             cost_snapshot=spec.cost_snapshot,
             cost_per_game_snapshot=spec.cost_per_game_snapshot,
@@ -1216,6 +1241,7 @@ class PollService:
             poll_name_snapshot=poll_name,
             question_snapshot=question,
             opened_at=opened_at,
+            game_date=spec.game_date,
             chat_id=chat_id,
             poll_msg_id=poll_message.message_id,
             info_msg_id=info_message.message_id if info_message else None,
@@ -1229,6 +1255,9 @@ class PollService:
         )
         self._update_tasks[poll_message.poll.id] = None
         self.persist_state()
+        # /skip мог прийти, пока Telegram создавал опрос и сообщение с составом.
+        if await self._cancel_if_skipped(bot, self._poll_data[poll_message.poll.id]):
+            return chat_id
 
         logging.info(
             f"✅ Опрос '{poll_name}' успешно создан! "
@@ -1313,6 +1342,126 @@ class PollService:
         self._update_tasks[poll_id] = None
         self.persist_state()
 
+    @staticmethod
+    async def _stop_telegram_poll(bot: Bot, chat_id: int, message_id: int) -> bool:
+        try:
+            result = await call_with_network_retry(
+                lambda: bot.stop_poll(chat_id=chat_id, message_id=message_id),
+                action_name="stop poll",
+                exceptions=(TelegramNetworkError, asyncio.TimeoutError, OSError),
+            )
+            return result is not None
+        except TelegramAPIError as error:
+            if any(
+                reason in error.message
+                for reason in (
+                    "message with poll to stop not found",
+                    "poll has already been closed",
+                )
+            ):
+                return True
+            logger.exception("Ошибка остановки опроса %s", message_id)
+            return False
+
+    @staticmethod
+    async def _delete_roster_message(bot: Bot, chat_id: int, message_id: int) -> bool:
+        try:
+            result = await call_with_network_retry(
+                lambda: bot.delete_message(chat_id=chat_id, message_id=message_id),
+                action_name="delete roster message",
+                exceptions=(TelegramNetworkError, asyncio.TimeoutError, OSError),
+            )
+            return bool(result)
+        except TelegramAPIError as error:
+            if "message to delete not found" in error.message:
+                return True
+            logger.exception("Ошибка удаления состава %s", message_id)
+            return False
+
+    async def _cancel_if_skipped(self, bot: Bot, data: PollData) -> bool:
+        if (
+            data.kind != "regular"
+            or not data.game_date
+            or data.poll_template_id is None
+        ):
+            return False
+        if not is_game_skipped(
+            date.fromisoformat(data.game_date), data.poll_template_id, get_game_skips()
+        ):
+            return False
+        await self.cancel_skipped_games(bot, data.game_date, data.poll_template_id)
+        return True
+
+    async def cancel_skipped_games(
+        self, bot: Bot, game_date: str, hall_id: int | None
+    ) -> list[str]:
+        """Отменяет только игры на указанную дату. Возвращает пояснения для администратора."""
+        notes = []
+        cancelled = []
+        # Сначала исключаем ВСЕ затронутые опросы из расчёта, до первого await.
+        for game in get_regular_games_for_date(game_date, hall_id):
+            poll_id = game["poll_id"]
+            name = game["poll_name_snapshot"]
+            data = self.get_poll_data(poll_id)
+            if game["status"] == "closed" or (data and data.status == "closing"):
+                notes.append(
+                    f"⚠️ {name}: опрос уже закрыт или идёт расчёт. Автоматического возврата нет."
+                )
+                continue
+            if not close_game(
+                poll_id, status="cancelled", closed_at=datetime.now(UTC).isoformat()
+            ):
+                notes.append(f"⚠️ {name}: не удалось подтвердить отмену опроса в базе.")
+                continue
+            self.cancel_update_task(poll_id)
+            self.delete_poll(poll_id)
+            cancelled.append(game)
+
+        if cancelled:
+            self.persist_state()
+            notes.append(f"Отменено игр без списания: {len(cancelled)}.")
+        for game in cancelled:
+            notes.extend(await self._announce_cancelled_game(bot, game))
+        return notes
+
+    async def _announce_cancelled_game(
+        self, bot: Bot, game: dict[str, Any]
+    ) -> list[str]:
+        chat_id = game["chat_id"]
+        name = game["poll_name_snapshot"]
+        notes = []
+        stopped = await self._stop_telegram_poll(bot, chat_id, game["poll_message_id"])
+        if not stopped:
+            notes.append(f"⚠️ {name}: проверьте остановку опроса в Telegram.")
+        info_id = game["info_message_id"]
+        if info_id and not await self._delete_roster_message(bot, chat_id, info_id):
+            notes.append(f"⚠️ {name}: не удалось удалить список игроков.")
+
+        when = date.fromisoformat(game["game_date"]).strftime("%d.%m.%Y")
+        if game["game_hour_utc"] is not None:
+            hour = (game["game_hour_utc"] + 3) % 24
+            when += f" в {hour:02d}:{game['game_minute_utc']:02d} МСК"
+        status = (
+            "Голосование остановлено." if stopped else "Голоса больше не учитываются."
+        )
+        try:
+            message = await self._safe_send_message(
+                bot,
+                chat_id=chat_id,
+                text=(
+                    f"🚫 <b>Игра отменена</b>\n\n🏐 {escape_html(name)}\n📅 {when}\n\n"
+                    f"{status}\nСредства с игроков не списаны."
+                ),
+                parse_mode="HTML",
+                action_name="announce cancelled game",
+            )
+        except TelegramAPIError:
+            logger.exception("Не удалось сообщить об отмене игры %s", game["poll_id"])
+            message = None
+        if message is None:
+            notes.append(f"⚠️ {name}: сообщите игрокам об отмене вручную.")
+        return notes
+
     async def close_poll(self, bot: Bot, poll_id: str) -> None:
         """
         Закрыть активный опрос и опубликовать финальный список.
@@ -1343,34 +1492,12 @@ class PollService:
         )
         create_backup(backup_reason)
 
-        # Останавливаем опрос
-        try:
-            logging.debug(f"Остановка опроса (message_id={data.poll_msg_id})...")
-
-            @retry_async(
-                (TelegramNetworkError, asyncio.TimeoutError, OSError), tries=3, delay=2
-            )
-            async def stop_poll_with_retry():
-                try:
-                    await bot.stop_poll(
-                        chat_id=data.chat_id, message_id=data.poll_msg_id
-                    )
-                except TelegramBadRequest as e:
-                    if "message with poll to stop not found" in e.message:
-                        logging.warning(
-                            f"⚠️ Опрос '{poll_name}' уже удален из Telegram."
-                        )
-                        return
-                    raise
-
-            await stop_poll_with_retry()
-            logging.info(f"✅ Опрос '{poll_name}' (poll_id={poll_id}) остановлен")
-        except (TelegramAPIError, TelegramNetworkError, asyncio.TimeoutError, OSError):
-            logging.exception(
-                f"❌ Не удалось остановить опрос '{poll_name}' "
-                f"(chat_id={data.chat_id}, poll_msg_id={data.poll_msg_id}). "
-                f"Продолжаем обработку финального списка..."
-            )
+        if await self._cancel_if_skipped(bot, data):
+            return
+        await self._stop_telegram_poll(bot, data.chat_id, data.poll_msg_id)
+        # Пока Telegram отвечал, /skip мог убрать опрос из активных.
+        if self.get_poll_data(poll_id) is not data or data.status != "open":
+            return
 
         if data.kind == "monthly_subscription":
             await self._close_monthly_subscription_poll(bot, poll_id, poll_name, data)
@@ -1383,6 +1510,8 @@ class PollService:
             return
 
         roster = self._build_regular_roster(data)
+        # С этого момента нельзя обещать отмену: до отправки отчёта уже проходят списания.
+        data.status = "closing"
 
         # Обработка списания средств для платных залов
         charge_rows = await self._process_payment_deduction(bot, poll_name, roster)
@@ -1441,33 +1570,8 @@ class PollService:
                 f"запасных: {reserve_count}, в листе ожидания: {booked_count})"
             )
 
-            # Удаляем старое информационное сообщение
             if info_msg_id:
-                try:
-                    logging.debug("Удаление старого информационного сообщения...")
-
-                    @retry_async(
-                        (TelegramNetworkError, asyncio.TimeoutError, OSError),
-                        tries=3,
-                        delay=2,
-                    )
-                    async def delete_old_with_retry():
-                        await bot.delete_message(
-                            chat_id=data.chat_id, message_id=info_msg_id
-                        )
-
-                    await delete_old_with_retry()
-                    logging.info("✅ Старое сообщение удалено")
-                except (
-                    TelegramAPIError,
-                    TelegramNetworkError,
-                    asyncio.TimeoutError,
-                    OSError,
-                ):
-                    logging.warning(
-                        f"⚠️ Не удалось удалить старое сообщение (message_id={info_msg_id}). "
-                        f"Возможно, оно уже удалено вручную."
-                    )
+                await self._delete_roster_message(bot, data.chat_id, info_msg_id)
         except (
             TelegramAPIError,
             TelegramNetworkError,

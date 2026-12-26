@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .types import PollTemplate
-from .utils import normalize_telegram_username
+from .utils import next_game_moscow, normalize_telegram_username
 
 # Ключи хранения в kv_store
 BOT_STATE_KEY = "bot_state"
@@ -1684,25 +1684,27 @@ def close_game(
     status: str = "closed",
     closed_at: str,
     final_message_id: int | None = None,
-) -> None:
-    """Закрывает игру в БД."""
+) -> bool:
+    """Закрывает игру или дополняет данные закрытия, не перезаписывая отмену."""
     try:
         init_db()
         with _connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE games
                 SET status = ?,
                     closed_at = ?,
                     final_message_id = COALESCE(?, final_message_id),
                     updated_at = CURRENT_TIMESTAMP
-                WHERE poll_id = ?
+                WHERE poll_id = ? AND (status = 'open' OR (status = 'closed' AND ? = 'closed'))
                 """,
-                (status, closed_at, final_message_id, poll_id),
+                (status, closed_at, final_message_id, poll_id, status),
             )
             conn.commit()
+            return cursor.rowcount == 1
     except sqlite3.Error:
         logging.exception(f"❌ Ошибка при закрытии игры poll_id={poll_id}")
+        return False
 
 
 def save_monthly_vote(game_poll_id: str, player_id: int, option_ids: list[int]) -> None:
@@ -1786,6 +1788,36 @@ def get_open_games() -> list[dict[str, Any]]:
     except sqlite3.Error:
         logging.exception("❌ Ошибка при получении списка открытых игр")
         return []
+
+
+def get_regular_games_for_date(
+    game_date: str, hall_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Ищет опросы на дату игры, в том числе открытые до сохранения game_date."""
+    init_db()
+    with _connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT g.*, t.game_day, t.game_hour_utc, t.game_minute_utc
+            FROM games g LEFT JOIN poll_templates t ON t.id = g.poll_template_id
+            WHERE g.kind = 'regular' AND g.status IN ('open', 'closed')
+              AND (? IS NULL OR g.poll_template_id = ?)
+              AND (g.game_date = ? OR (g.game_date IS NULL AND t.id IS NOT NULL
+                   AND date(g.opened_at, '+3 hours') BETWEEN date(?, '-7 days') AND ?))
+            """,
+            (hall_id, hall_id, game_date, game_date, game_date),
+        ).fetchall()
+
+    games = []
+    for row in rows:
+        game = dict(row)
+        if not game["game_date"]:
+            opened_at = datetime.fromisoformat(game["opened_at"])
+            game["game_date"] = next_game_moscow(game, opened_at).date().isoformat()
+        if game["game_date"] == game_date:
+            games.append(game)
+    return games
 
 
 def get_open_game_by_template_id(poll_template_id: int) -> dict[str, Any] | None:

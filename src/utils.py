@@ -14,11 +14,14 @@ import re
 import time
 import traceback
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from collections.abc import Mapping
+from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from aiogram.types import User
+from apscheduler.triggers.cron import CronTrigger
 
 from .types import PollTemplate
 
@@ -97,6 +100,22 @@ def count_games_in_month(
     month_matrix = calendar.monthcalendar(year, month_num)
     count = sum(1 for week in month_matrix if week[weekday_idx] != 0)
     return count if count > 0 else default_games
+
+
+def next_game_moscow(hall: Mapping[str, Any], opened_at: datetime) -> datetime:
+    """Время игры по Москве для опроса, который мог открыться накануне."""
+    if opened_at.tzinfo is None:
+        opened_at = opened_at.replace(tzinfo=UTC)
+    trigger = CronTrigger(
+        day_of_week=hall.get("game_day", "*"),
+        hour=hall.get("game_hour_utc", 0),
+        minute=hall.get("game_minute_utc", 0),
+        timezone="UTC",
+    )
+    game = trigger.get_next_fire_time(None, opened_at)
+    if game is None:
+        raise ValueError("Не удалось определить дату игры")
+    return game.astimezone(ZoneInfo("Europe/Moscow"))
 
 
 def is_game_skipped(

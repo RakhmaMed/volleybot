@@ -1757,7 +1757,13 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         monthly = get_monthly_game_by_target_month(game_date.strftime("%Y-%m"))
         if monthly and monthly["status"] == "closed":
             text += "\n⚠️ Абонемент уже рассчитан. Списания не изменены."
-        text += "\nУже открытые опросы не меняются."
+        if adding:
+            poll_service: PollService = dp.workflow_data["poll_service"]
+            notes = await poll_service.cancel_skipped_games(bot, args[0], hall_id)
+            if notes:
+                text += "\n" + "\n".join(notes)
+        else:
+            text += "\nУже остановленные опросы не открываются заново."
         await reply(text)
 
     @router.message(Command("hall"))
@@ -3574,6 +3580,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         )
         voted_at = datetime.now(timezone.utc).isoformat()
         is_guest = await _is_guest_vote(data.chat_id, user.id)
+        if not poll_service.has_poll(poll_id):
+            return
 
         # Обновляем список голосующих
         yes_voters = poll_service.update_voters(
