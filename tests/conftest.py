@@ -1,7 +1,9 @@
 """Конфигурация pytest и общие фикстуры."""
 
 import logging
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -19,6 +21,29 @@ def temp_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     db_path = tmp_path / "volleybot.db"
     monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(db_path))
     return db_path
+
+
+@pytest.fixture(params=(9, 10), ids=("v9", "v10"))
+def baseline_version(request: pytest.FixtureRequest, temp_db: Path) -> int:
+    """Кладёт в temp_db копию исходной БД и возвращает версию до открытия ботом."""
+    version: int = request.param
+    fixtures = Path(__file__).parent / "fixtures"
+    scripts = ["schema_common.sql", f"schema_v{version}.sql", "sample_data.sql"]
+    if version == 10:
+        scripts.append("sample_data_v10.sql")
+
+    # Оба API могут изменить схему при открытии. Собираем эталон без них,
+    # а каждому тесту отдаём отдельную копию, даже если он меняет деньги.
+    with closing(sqlite3.connect(":memory:")) as source:
+        source.execute("PRAGMA foreign_keys = ON")
+        for script in scripts:
+            source.executescript((fixtures / script).read_text(encoding="utf-8"))
+        assert source.execute("PRAGMA user_version").fetchone() == (version,)
+        assert source.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert source.execute("PRAGMA foreign_key_check").fetchall() == []
+        with closing(sqlite3.connect(temp_db)) as copy:
+            source.backup(copy)
+    return version
 
 
 @pytest.fixture
