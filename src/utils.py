@@ -14,13 +14,17 @@ import re
 import time
 import traceback
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiogram.types import User
+from apscheduler.triggers.cron import CronTrigger
 from returns.result import Failure, Success
+
+from .types import PollTemplate
 
 # Rate limiting: хранение времени последних запросов
 # Структура: {user_id: [timestamp1, timestamp2, ...]}
@@ -101,6 +105,52 @@ def count_games_in_month(
     month_matrix = calendar.monthcalendar(year, month_num)
     count = sum(1 for week in month_matrix if week[weekday_idx] != 0)
     return count if count > 0 else default_games
+
+
+def next_game_moscow(hall: Mapping[str, Any], opened_at: datetime) -> datetime:
+    """Время игры по Москве для опроса, который мог открыться накануне."""
+    if opened_at.tzinfo is None:
+        opened_at = opened_at.replace(tzinfo=UTC)
+    trigger = CronTrigger(
+        day_of_week=hall.get("game_day", "*"),
+        hour=hall.get("game_hour_utc", 0),
+        minute=hall.get("game_minute_utc", 0),
+        timezone="UTC",
+    )
+    game = trigger.get_next_fire_time(None, opened_at)
+    if game is None:
+        raise ValueError("Не удалось определить дату игры")
+    return game.astimezone(ZoneInfo("Europe/Moscow"))
+
+
+def is_game_skipped(
+    game_date: date, hall_id: int, skips: list[tuple[str, int | None]]
+) -> bool:
+    day = game_date.isoformat()
+    return (day, None) in skips or (day, hall_id) in skips
+
+
+def monthly_game_schedule(
+    hall: PollTemplate, month: str, skips: list[tuple[str, int | None]]
+) -> tuple[int, tuple[str, ...]]:
+    """Число игр и даты отмен в московском календарном месяце."""
+    day = str(hall.get("game_day") or "*").lower()
+    weekday = WEEKDAY_TO_INDEX.get(day)
+    # С 21:00 UTC в Москве уже следующие сутки.
+    if weekday is not None and int(hall.get("game_hour_utc") or 0) >= 21:
+        weekday = (weekday + 1) % 7
+        day = next(key for key, value in WEEKDAY_TO_INDEX.items() if value == weekday)
+    count = count_games_in_month(day, month)
+    cancelled = sorted(
+        {
+            value
+            for value, hall_id in skips
+            if value.startswith(f"{month}-")
+            and (hall_id is None or hall_id == hall.get("id"))
+            and (day == "*" or date.fromisoformat(value).weekday() == weekday)
+        }
+    )
+    return max(0, count - len(cancelled)), tuple(cancelled)
 
 
 def get_next_month_str(now: datetime | None = None) -> str:

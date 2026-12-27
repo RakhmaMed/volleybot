@@ -6,6 +6,7 @@ from returns.pipeline import flow
 from returns.pointfree import bind
 from returns.result import Failure, Result, Success
 
+from src import db
 from src.db2 import (
     DB,
     add_poll_subscription,
@@ -139,24 +140,27 @@ class TestDBPolls:
         assert row["status"] == "closed"
         assert row["final_message_id"] == 12
 
-    # def test_init_db_migrates_guest_columns_from_previous_schema(self, test_db):
-    #     test_db.conn.execute("ALTER TABLE game_participants DROP COLUMN guest_free_reason")
-    #     test_db.conn.execute("ALTER TABLE game_participants DROP COLUMN is_guest")
-    #     test_db.conn.execute("ALTER TABLE players DROP COLUMN is_guest")
-    #     test_db.conn.execute("PRAGMA user_version = 8")
-    #     test_db.conn.commit()
+    def test_init_db_migrates_guest_columns_from_previous_schema(self) -> None:
+        """Обновление до схемы 10 сохраняет поддержку баз без гостевых полей."""
+        # Проверяем именно init_db рабочего бота. У конструктора DB2 своя схема.
+        db.init_db()
+        with db._connect() as conn:
+            conn.execute("ALTER TABLE game_participants DROP COLUMN guest_free_reason")
+            conn.execute("ALTER TABLE game_participants DROP COLUMN is_guest")
+            conn.execute("ALTER TABLE players DROP COLUMN is_guest")
+            conn.execute("PRAGMA user_version = 8")
+            conn.commit()
 
-    #     player_columns = {
-    #         row[1] for row in test_db.conn.execute("PRAGMA table_info(players)")
-    #     }
-    #     participant_columns = {
-    #         row[1] for row in test_db.conn.execute("PRAGMA table_info(game_participants)")
-    #     }
-    #     user_version = test_db.conn.execute("PRAGMA user_version").fetchone()[0]
-    #     assert "is_guest" in player_columns
-    #     assert "is_guest" in participant_columns
-    #     assert "guest_free_reason" in participant_columns
-    #     assert user_version == 9
+        db.init_db()
+
+        with db._connect() as conn:
+            player_columns = {row[1] for row in conn.execute("PRAGMA table_info(players)")}
+            participant_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(game_participants)")
+            }
+            assert "is_guest" in player_columns
+            assert {"is_guest", "guest_free_reason"} <= participant_columns
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
 
     def test_save_game_participants_persists_guest_fields(self, test_db: DB) -> None:
         save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
@@ -198,6 +202,29 @@ class TestDBPolls:
             ("regular-guest", 123),
         ).fetchone()
         assert tuple(row) == (1, "first_games")
+
+    def test_get_monthly_game_by_target_month_finds_closed_game(self) -> None:
+        """Закрытый опрос блокирует повтор за целевой месяц, а не за месяц открытия."""
+        db.init_db()
+        assert db.create_game(
+            poll_id="monthly-september",
+            kind="monthly_subscription",
+            status="closed",
+            poll_template_id=None,
+            poll_name_snapshot="monthly_subscription",
+            question_snapshot="Абонемент?",
+            chat_id=1,
+            poll_message_id=20,
+            opened_at="2026-08-31T19:00:00+00:00",
+            target_month_snapshot="2026-09",
+        )
+
+        game = db.get_monthly_game_by_target_month("2026-09")
+
+        assert game is not None
+        assert game["poll_id"] == "monthly-september"
+        assert db.get_monthly_game_by_target_month("2026-08") is None
+        assert db.get_monthly_game_by_target_month("2026-10") is None
 
     def test_monthly_votes_and_stats(self, test_db: DB) -> None:
         save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
@@ -634,270 +661,33 @@ class TestDBPolls:
             )
             test_db.conn.commit()
 
-    # def test_init_db_fails_on_legacy_poll_templates_schema(self, temp_db):
-    #     """init_db падает на legacy-схеме poll_templates с monthly_cost."""
-    #     with _connect() as conn:
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE poll_templates (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 name TEXT NOT NULL UNIQUE,
-    #                 place TEXT,
-    #                 message TEXT NOT NULL,
-    #                 open_day TEXT NOT NULL DEFAULT '*',
-    #                 open_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 open_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_day TEXT NOT NULL DEFAULT '*',
-    #                 game_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 cost INTEGER NOT NULL DEFAULT 0,
-    #                 monthly_cost INTEGER NOT NULL DEFAULT 0,
-    #                 enabled INTEGER NOT NULL DEFAULT 1,
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE poll_subscriptions (
-    #                 poll_template_id INTEGER NOT NULL,
-    #                 user_id INTEGER NOT NULL,
-    #                 PRIMARY KEY (poll_template_id, user_id)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE transactions (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 player_id INTEGER NOT NULL,
-    #                 amount INTEGER NOT NULL,
-    #                 description TEXT,
-    #                 poll_template_id INTEGER,
-    #                 poll_name_snapshot TEXT,
-    #                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE hall_payments (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 poll_template_id INTEGER NOT NULL,
-    #                 month TEXT NOT NULL,
-    #                 amount INTEGER NOT NULL,
-    #                 paid_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    #                 UNIQUE(poll_template_id, month)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE games (
-    #                 poll_id TEXT PRIMARY KEY,
-    #                 kind TEXT NOT NULL,
-    #                 status TEXT NOT NULL,
-    #                 poll_template_id INTEGER,
-    #                 poll_name_snapshot TEXT NOT NULL,
-    #                 question_snapshot TEXT NOT NULL,
-    #                 chat_id INTEGER NOT NULL,
-    #                 poll_message_id INTEGER NOT NULL,
-    #                 info_message_id INTEGER,
-    #                 final_message_id INTEGER,
-    #                 opened_at TEXT NOT NULL,
-    #                 closed_at TEXT,
-    #                 game_date TEXT,
-    #                 place_snapshot TEXT,
-    #                 cost_snapshot INTEGER NOT NULL DEFAULT 0,
-    #                 cost_per_game_snapshot INTEGER NOT NULL DEFAULT 0,
-    #                 options_json TEXT NOT NULL DEFAULT '[]',
-    #                 option_poll_names_json TEXT NOT NULL DEFAULT '[]',
-    #                 target_month_snapshot TEXT,
-    #                 last_info_text TEXT NOT NULL DEFAULT '⏳ Идёт сбор голосов...',
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE game_participants (
-    #                 game_poll_id TEXT NOT NULL,
-    #                 player_id INTEGER NOT NULL,
-    #                 roster_bucket TEXT NOT NULL,
-    #                 sort_order INTEGER NOT NULL,
-    #                 is_subscriber INTEGER NOT NULL DEFAULT 0,
-    #                 charged_amount INTEGER NOT NULL DEFAULT 0,
-    #                 charge_source TEXT NOT NULL DEFAULT 'none',
-    #                 balance_before INTEGER,
-    #                 balance_after INTEGER,
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 PRIMARY KEY (game_poll_id, player_id)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE monthly_poll_votes (
-    #                 game_poll_id TEXT NOT NULL,
-    #                 player_id INTEGER NOT NULL,
-    #                 option_ids_json TEXT NOT NULL,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 PRIMARY KEY (game_poll_id, player_id)
-    #             )
-    #             """
-    #         )
-    #         conn.commit()
+    # В каждом случае меняем только нужную часть схемы рабочего API. Иначе
+    # init_db может упасть из-за отсутствия другой таблицы и скрыть регрессию.
+    def test_init_db_fails_on_legacy_poll_templates_schema(self) -> None:
+        db.init_db()
+        with db._connect() as conn:
+            conn.execute("ALTER TABLE poll_templates RENAME COLUMN cost_per_game TO monthly_cost")
 
-    #     with pytest.raises(sqlite3.DatabaseError, match="unexpected columns"):
-    #         init_db()
+        with pytest.raises(sqlite3.DatabaseError, match="poll_templates: unexpected columns.*monthly_cost"):
+            db.init_db()
 
-    # def test_init_db_fails_on_legacy_games_snapshot_column(self, temp_db):
-    #     """init_db падает, если games содержит monthly_cost_snapshot вместо актуального имени."""
-    #     with _connect() as conn:
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE poll_templates (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 name TEXT NOT NULL UNIQUE,
-    #                 place TEXT,
-    #                 message TEXT NOT NULL,
-    #                 open_day TEXT NOT NULL DEFAULT '*',
-    #                 open_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 open_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_day TEXT NOT NULL DEFAULT '*',
-    #                 game_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 cost INTEGER NOT NULL DEFAULT 0,
-    #                 cost_per_game INTEGER NOT NULL DEFAULT 0,
-    #                 enabled INTEGER NOT NULL DEFAULT 1,
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE poll_subscriptions (
-    #                 poll_template_id INTEGER NOT NULL,
-    #                 user_id INTEGER NOT NULL,
-    #                 PRIMARY KEY (poll_template_id, user_id)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE transactions (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 player_id INTEGER NOT NULL,
-    #                 amount INTEGER NOT NULL,
-    #                 description TEXT,
-    #                 poll_template_id INTEGER,
-    #                 poll_name_snapshot TEXT,
-    #                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE hall_payments (
-    #                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-    #                 poll_template_id INTEGER NOT NULL,
-    #                 month TEXT NOT NULL,
-    #                 amount INTEGER NOT NULL,
-    #                 paid_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    #                 UNIQUE(poll_template_id, month)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE games (
-    #                 poll_id TEXT PRIMARY KEY,
-    #                 kind TEXT NOT NULL,
-    #                 status TEXT NOT NULL,
-    #                 poll_template_id INTEGER,
-    #                 poll_name_snapshot TEXT NOT NULL,
-    #                 question_snapshot TEXT NOT NULL,
-    #                 chat_id INTEGER NOT NULL,
-    #                 poll_message_id INTEGER NOT NULL,
-    #                 info_message_id INTEGER,
-    #                 final_message_id INTEGER,
-    #                 opened_at TEXT NOT NULL,
-    #                 closed_at TEXT,
-    #                 game_date TEXT,
-    #                 place_snapshot TEXT,
-    #                 cost_snapshot INTEGER NOT NULL DEFAULT 0,
-    #                 monthly_cost_snapshot INTEGER NOT NULL DEFAULT 0,
-    #                 options_json TEXT NOT NULL DEFAULT '[]',
-    #                 option_poll_names_json TEXT NOT NULL DEFAULT '[]',
-    #                 target_month_snapshot TEXT,
-    #                 last_info_text TEXT NOT NULL DEFAULT '⏳ Идёт сбор голосов...',
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE game_participants (
-    #                 game_poll_id TEXT NOT NULL,
-    #                 player_id INTEGER NOT NULL,
-    #                 roster_bucket TEXT NOT NULL,
-    #                 sort_order INTEGER NOT NULL,
-    #                 is_subscriber INTEGER NOT NULL DEFAULT 0,
-    #                 charged_amount INTEGER NOT NULL DEFAULT 0,
-    #                 charge_source TEXT NOT NULL DEFAULT 'none',
-    #                 balance_before INTEGER,
-    #                 balance_after INTEGER,
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 PRIMARY KEY (game_poll_id, player_id)
-    #             )
-    #             """
-    #         )
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE monthly_poll_votes (
-    #                 game_poll_id TEXT NOT NULL,
-    #                 player_id INTEGER NOT NULL,
-    #                 option_ids_json TEXT NOT NULL,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 PRIMARY KEY (game_poll_id, player_id)
-    #             )
-    #             """
-    #         )
-    #         conn.commit()
+    def test_init_db_fails_on_legacy_games_snapshot_column(self) -> None:
+        db.init_db()
+        with db._connect() as conn:
+            conn.execute(
+                "ALTER TABLE games RENAME COLUMN cost_per_game_snapshot TO monthly_cost_snapshot"
+            )
 
-    #     with pytest.raises(sqlite3.DatabaseError, match="games:"):
-    #         init_db()
+        with pytest.raises(sqlite3.DatabaseError, match="games: unexpected columns.*monthly_cost_snapshot"):
+            db.init_db()
 
-    # def test_init_db_fails_when_poll_template_id_is_not_primary_key(self, temp_db):
-    #     """init_db падает, если poll_templates.id не является primary key."""
-    #     with _connect() as conn:
-    #         conn.execute(
-    #             """
-    #             CREATE TABLE poll_templates (
-    #                 id INTEGER,
-    #                 name TEXT NOT NULL UNIQUE,
-    #                 place TEXT,
-    #                 message TEXT NOT NULL,
-    #                 open_day TEXT NOT NULL DEFAULT '*',
-    #                 open_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 open_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_day TEXT NOT NULL DEFAULT '*',
-    #                 game_hour_utc INTEGER NOT NULL DEFAULT 0,
-    #                 game_minute_utc INTEGER NOT NULL DEFAULT 0,
-    #                 cost INTEGER NOT NULL DEFAULT 0,
-    #                 cost_per_game INTEGER NOT NULL DEFAULT 0,
-    #                 enabled INTEGER NOT NULL DEFAULT 1,
-    #                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    #                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    #             )
-    #             """
-    #         )
-    #         _create_current_schema(conn)
-    #         conn.commit()
+    def test_init_db_fails_when_poll_template_id_is_not_primary_key(self) -> None:
+        db.init_db()
+        with db._connect() as conn:
+            # CREATE TABLE AS сохраняет имена колонок, но не переносит первичный ключ.
+            conn.execute("CREATE TABLE without_key AS SELECT * FROM poll_templates")
+            conn.execute("DROP TABLE poll_templates")
+            conn.execute("ALTER TABLE without_key RENAME TO poll_templates")
 
-    #     with pytest.raises(sqlite3.DatabaseError, match="poll_templates: primary key"):
-    #         init_db()
+        with pytest.raises(sqlite3.DatabaseError, match="poll_templates: primary key"):
+            db.init_db()

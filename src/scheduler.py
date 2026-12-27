@@ -16,12 +16,31 @@ from apscheduler.triggers.date import DateTrigger
 from .db import (
     cleanup_old_backups,
     clear_paid_poll_subscriptions,
+    get_game_skips,
     get_open_game_by_template_id,
     get_open_monthly_game,
     get_poll_templates,
 )
 from .services import BotStateService, PollService
 from .types import PollTemplate
+from .utils import is_game_skipped, next_game_moscow
+
+MONTHLY_MISFIRE_GRACE_SECONDS = 60 * 60
+MONTHLY_RECONCILIATION_JOB_ID = "monthly_subs_reconcile"
+
+
+def _upcoming_game_is_skipped(poll_template_id: int) -> bool:
+    skips = get_game_skips()
+    if not skips:
+        return False
+
+    # Опрос может открываться за несколько дней до игры.
+    for poll in get_poll_templates():
+        if poll.get("id") != poll_template_id:
+            continue
+        game = next_game_moscow(poll, datetime.now(ZoneInfo("UTC")))
+        return is_game_skipped(game.date(), poll_template_id, skips)
+    return False
 
 
 def create_poll_job(
@@ -31,6 +50,7 @@ def create_poll_job(
     poll_template_id: int | None = None,
     *,
     monthly: bool = False,
+    monthly_target_month: str | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """
     Создаёт асинхронную задачу для отправки опроса.
@@ -47,16 +67,26 @@ def create_poll_job(
     async def job() -> None:
         chat_id: int = bot_state_service.get_chat_id()
         if monthly:
-            new_chat_id = await poll_service.open_monthly_subscription_poll(
-                bot,
-                chat_id,
-                bot_state_service.is_enabled(),
-            )
+            if monthly_target_month is None:
+                new_chat_id = await poll_service.open_monthly_subscription_poll(
+                    bot,
+                    chat_id,
+                    bot_state_service.is_enabled(),
+                )
+            else:
+                new_chat_id = await poll_service.open_monthly_subscription_poll(
+                    bot,
+                    chat_id,
+                    bot_state_service.is_enabled(),
+                    monthly_target_month,
+                )
         else:
             if poll_template_id is None:
                 logging.warning(
                     "⚠️ poll_template_id не задан для regular poll job, открытие пропущено"
                 )
+                return
+            if _upcoming_game_is_skipped(poll_template_id):
                 return
             new_chat_id = await poll_service.open_regular_poll(
                 bot,
@@ -75,6 +105,9 @@ def create_close_poll_job(
     poll_service: PollService,
     poll_template_id: int | None = None,
     monthly: bool = False,
+    *,
+    scheduler: AsyncIOScheduler | None = None,
+    bot_state_service: BotStateService | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """
     Создаёт асинхронную задачу для закрытия опроса.
@@ -100,6 +133,17 @@ def create_close_poll_job(
         if game is None:
             return
         await poll_service.close_poll(bot, str(game["poll_id"]))
+
+        if monthly and scheduler is not None and bot_state_service is not None:
+            if get_open_monthly_game() is None:
+                reconcile_monthly_subscription_jobs(
+                    scheduler, bot, bot_state_service, poll_service
+                )
+            else:
+                logging.warning(
+                    "⚠️ Месячный опрос остался открытым после закрытия; "
+                    "следующий цикл пока не запланирован"
+                )
 
     return job
 
@@ -133,6 +177,52 @@ def create_reminder_job(
     return job
 
 
+def reconcile_monthly_subscription_jobs(
+    scheduler: AsyncIOScheduler,
+    bot: Bot,
+    bot_state_service: BotStateService,
+    poll_service: PollService,
+) -> None:
+    """Восстанавливает месячные jobs из актуального состояния БД."""
+    enabled_poll_templates = [
+        poll for poll in get_poll_templates() if int(poll.get("enabled", 1) or 0) == 1
+    ]
+    _schedule_monthly_subscription_poll(
+        scheduler,
+        bot,
+        bot_state_service,
+        poll_service,
+        enabled_poll_templates,
+    )
+
+
+def _schedule_monthly_reconciliation_job(
+    scheduler: AsyncIOScheduler,
+    bot: Bot,
+    bot_state_service: BotStateService,
+    poll_service: PollService,
+) -> None:
+    """Добавляет ежедневную страховочную сверку месячного расписания."""
+
+    async def reconciliation_job() -> None:
+        reconcile_monthly_subscription_jobs(
+            scheduler, bot, bot_state_service, poll_service
+        )
+
+    scheduler.add_job(
+        reconciliation_job,
+        trigger=CronTrigger(
+            hour=3,
+            minute=5,
+            timezone="Europe/Moscow",
+        ),
+        id=MONTHLY_RECONCILIATION_JOB_ID,
+        name="Абонемент (сверка расписания)",
+        replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
+    )
+
+
 def setup_scheduler(
     scheduler: AsyncIOScheduler,
     bot: Bot,
@@ -155,6 +245,9 @@ def setup_scheduler(
         id="backup_cleanup",
         name="Бэкапы (очистка)",
         replace_existing=True,
+    )
+    _schedule_monthly_reconciliation_job(
+        scheduler, bot, bot_state_service, poll_service
     )
 
     # Загружаем шаблоны опросов из БД
@@ -220,6 +313,10 @@ def refresh_scheduler(
     for job_id in jobs_to_remove:
         scheduler.remove_job(job_id)
         logging.debug(f"🗑️ Удалена задача: {job_id}")
+
+    _schedule_monthly_reconciliation_job(
+        scheduler, bot, bot_state_service, poll_service
+    )
 
     # Перезагружаем из БД
     poll_templates = get_poll_templates()
@@ -408,6 +505,8 @@ def _schedule_monthly_subscription_poll(
         logging.info("ℹ️ Платные опросы не найдены, месячный опрос не запланирован")
         return
 
+    skips = get_game_skips()
+
     def month_bounds(base: datetime) -> tuple[datetime, datetime]:
         # Границы считаем в МСК, потому что правило запуска месячного опроса
         # привязано к локальному календарному месяцу игроков.
@@ -439,6 +538,7 @@ def _schedule_monthly_subscription_poll(
         }
         last_game: datetime | None = None
         for poll in paid_polls:
+            hall_id = int(poll.get("id", 0) or 0)
             game_day = str(poll.get("game_day", "*"))
             game_hour_utc = int(poll.get("game_hour_utc", 0) or 0)
             game_minute_utc = int(poll.get("game_minute_utc", 0) or 0)
@@ -454,23 +554,19 @@ def _schedule_monthly_subscription_poll(
                         tzinfo=utc_tz,
                     )
                     dt_moscow = dt_utc.astimezone(moscow_tz)
-                    if month_start_moscow <= dt_moscow < next_month_start_moscow:
-                        if last_game is None or dt_moscow > last_game:
-                            last_game = dt_moscow
+                    if (
+                        month_start_moscow <= dt_moscow < next_month_start_moscow
+                        and (last_game is None or dt_moscow > last_game)
+                        and not is_game_skipped(dt_moscow.date(), hall_id, skips)
+                    ):
+                        last_game = dt_moscow
                 current_date += timedelta(days=1)
         return last_game
 
     month_start, next_month_start = month_bounds(now_moscow)
     last_game = last_game_in_month(month_start, next_month_start)
-    if last_game is None:
-        logging.warning("⚠️ Не удалось найти последнюю игру месяца для платных опросов")
-        return
-
-    # Голосование за абонемент начинается в 22:00 МСК в день последней
-    # платной игры текущего месяца. Если планировщик запустили после этого
-    # момента, ближайшее голосование уже пропущено — планируем следующий месяц.
-    open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
-    if open_moscow <= now_moscow:
+    # Если все игры отменены или время открытия уже прошло, берём следующий месяц.
+    if last_game is None or last_game.replace(hour=22, minute=0) <= now_moscow:
         month_start, next_month_start = month_bounds(next_month_start)
         last_game = last_game_in_month(month_start, next_month_start)
         if last_game is None:
@@ -478,7 +574,9 @@ def _schedule_monthly_subscription_poll(
                 "⚠️ Не удалось найти последнюю игру следующего месяца для платных опросов"
             )
             return
-        open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
+
+    open_moscow = last_game.replace(hour=22, minute=0, second=0, microsecond=0)
+    target_month = next_month_start.strftime("%Y-%m")
 
     # Перед открытием сбрасываем старые платные подписки, на следующий день
     # напоминаем о дедлайне, а закрываем голосование ровно через 24 часа.
@@ -505,6 +603,7 @@ def _schedule_monthly_subscription_poll(
         id=clear_job_id,
         name="Абонемент (очистка подписок)",
         replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
     )
 
     poll_job = create_poll_job(
@@ -512,6 +611,7 @@ def _schedule_monthly_subscription_poll(
         bot_state_service,
         poll_service,
         monthly=True,
+        monthly_target_month=target_month,
     )
     scheduler.add_job(
         poll_job,
@@ -519,6 +619,7 @@ def _schedule_monthly_subscription_poll(
         id=open_job_id,
         name="Абонемент (открытие)",
         replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
     )
 
     reminder_text = (
@@ -533,21 +634,30 @@ def _schedule_monthly_subscription_poll(
         id=reminder_job_id,
         name="Абонемент (напоминание)",
         replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
     )
 
-    close_job = create_close_poll_job(bot, poll_service, monthly=True)
+    close_job = create_close_poll_job(
+        bot,
+        poll_service,
+        monthly=True,
+        scheduler=scheduler,
+        bot_state_service=bot_state_service,
+    )
     scheduler.add_job(
         close_job,
         trigger=DateTrigger(run_date=to_utc(close_moscow)),
         id=close_job_id,
         name="Абонемент (закрытие)",
         replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
     )
 
     logging.info(
         "📆 Месячный опрос на абонемент запланирован: "
-        f"очистка={clear_moscow}, открытие={open_moscow}, "
-        f"напоминание={reminder_moscow}, закрытие={close_moscow}"
+        f"target_month={target_month}, очистка={clear_moscow}, "
+        f"открытие={open_moscow}, напоминание={reminder_moscow}, "
+        f"закрытие={close_moscow}"
     )
 
 
@@ -597,6 +707,7 @@ def _schedule_active_monthly_subscription_poll(
             id=reminder_job_id,
             name="Абонемент (напоминание)",
             replace_existing=True,
+            misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
         )
     else:
         logging.info(
@@ -612,13 +723,20 @@ def _schedule_active_monthly_subscription_poll(
             close_run_moscow,
         )
 
-    close_job = create_close_poll_job(bot, poll_service, monthly=True)
+    close_job = create_close_poll_job(
+        bot,
+        poll_service,
+        monthly=True,
+        scheduler=scheduler,
+        bot_state_service=bot_state_service,
+    )
     scheduler.add_job(
         close_job,
         trigger=DateTrigger(run_date=to_utc(close_run_moscow)),
         id=close_job_id,
         name="Абонемент (закрытие)",
         replace_existing=True,
+        misfire_grace_time=MONTHLY_MISFIRE_GRACE_SECONDS,
     )
 
     logging.info(

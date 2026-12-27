@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-from datetime import UTC, datetime
+import sqlite3
+from datetime import UTC, date, datetime
 from typing import Never
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -28,17 +31,19 @@ from aiogram.types import (
     Update,
     User,
 )
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from .config import GEMINI_TOKEN
 from .db import (
+    add_game_skip,
     add_poll_subscription,
     create_backup,
     ensure_player,
     find_player_by_name,
     get_all_players,
     get_fund_balance,
+    get_game_skips,
     get_guest_players,
-    get_messages,
+    get_monthly_game_by_target_month,
     get_open_monthly_game,
     get_player_balance,
     get_player_info,
@@ -46,11 +51,14 @@ from .db import (
     get_players_with_balance,
     get_poll_stats,
     get_poll_templates,
+    get_regular_games_for_date,
     get_stats_summary,
     get_unpaid_halls,
-    insert_message,
     load_state,
     record_hall_payment_atomic,
+    refund_closed_games_atomic,
+    remove_game_skip,
+    rename_player,
     save_monthly_vote,
     save_poll_template,
     save_state,
@@ -61,12 +69,13 @@ from .db import (
 )
 from .scheduler import refresh_scheduler
 from .services import AdminService, BotStateService, PollService
+from .services.game_cancellation import CancellationPlan, plan_cancellation
 from .types import PollTemplate
 from .utils import (
     call_with_network_retry,
-    count_games_in_month,
     escape_html,
     format_player_link,
+    monthly_game_schedule,
     normalize_telegram_username,
     rate_limit_check,
     retry_async,
@@ -99,13 +108,6 @@ emoji_map = [
 logging.info("🔄 Загружен модуль handlers.py - VERSION 2026-01-29-v2")
 
 
-def _create_genai_client():
-    # Keep the SDK lazy: importing it emits a deprecation warning on Python 3.14.
-    from google import genai
-
-    return genai.Client(api_key=GEMINI_TOKEN)
-
-
 @retry_async(
     (TelegramNetworkError, asyncio.TimeoutError, OSError),
     tries=None,
@@ -126,7 +128,6 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="schedule", description="Показать расписание опросов"),
         BotCommand(command="balance", description="Показать мой баланс"),
         BotCommand(command="stats", description="Показать статистику"),
-        BotCommand(command="ask", description="Задать вопрос"),
     ]
 
     # Команды для администраторов (включая пользовательские)
@@ -138,13 +139,15 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="subs", description="Абонементы по дням / добавить"),
         BotCommand(command="pay", description="Изменить баланс / оплата зала"),
         BotCommand(command="restore", description="Восстановить баланс (без кассы)"),
-        BotCommand(
-            command="open_monthly", description="Тест: открыть опрос абонемента"
-        ),
+        BotCommand(command="cancel_game", description="Отмены и возвраты: YYYY-MM-DD [ID]"),
+        BotCommand(command="unskip", description="Вернуть игры: YYYY-MM-DD [ID]"),
+        BotCommand(command="open_monthly", description="Открыть абонемент: YYYY-MM"),
         BotCommand(
             command="close_monthly", description="Тест: закрыть опрос абонемента"
         ),
-        BotCommand(command="player", description="Подробная информация об игроках"),
+        BotCommand(
+            command="player", description="Информация об игроках / переименовать"
+        ),
         BotCommand(command="guest", description="Управление гостями"),
         BotCommand(
             command="ball_donate", description="Переключить донат мяча у игрока"
@@ -783,10 +786,15 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             "/restore [имя] [сумма] — найти игрока и восстановить баланс\n"
             "/player — список всех игроков с подробной информацией\n"
             "/player [имя] — информация об одном игроке (по имени, @username или ID)\n"
+            "/player rename PLAYER Новое имя — переименовать игрока\n"
+            "/player rename Новое имя — переименовать в ответ на сообщение\n"
             "/guest — список гостей / добавить / убрать гостя\n"
             "/ball_donate — переключить донат мяча у игрока (reply)\n"
             "/ball_donate [имя] — переключить донат мяча по имени, @username или ID\n"
             "/hall — управление залами и расписанием\n"
+            "/cancel_game — предстоящие отмены игр\n"
+            "/cancel_game YYYY-MM-DD [ID] — отменить игры (МСК), для закрытых — подтвердить возврат\n"
+            "/unskip YYYY-MM-DD [ID] — убрать отмены на дату\n"
             "/start — включить бота\n"
             "/stop — выключить бота\n\n"
             "<b>Как пользоваться:</b>\n"
@@ -812,86 +820,6 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             f'<tg-emoji emoji-id="{CUSTOM_EMOJI_ID}">😨</tg-emoji>',
             parse_mode="HTML",
         )
-
-    @router.message(Command("ask"))
-    async def ask_handler(message: Message) -> None:
-        """Команда для ответов на вопросы с помощью ИИ"""
-        user = message.from_user
-        if user is None:
-            return
-
-        # Проверка rate limit
-        rate_limit_error = rate_limit_check(user, is_admin=False)
-        if rate_limit_error:
-            try:
-                await message.reply(rate_limit_error)
-            except TelegramNetworkError:
-                logging.warning("⚠️ Сетевая ошибка при отправке rate limit сообщения")
-            return
-
-        client = _create_genai_client()
-
-        interaction = client.interactions.create(
-            model="gemini-3.5-flash", input=message.text
-        )
-
-        try:
-            msg = interaction.output_text if interaction.output_text else ""  # type: ignore[union-attr]
-            await message.reply(msg)
-            if user:
-                logging.info(
-                    f"📖 Вопрос от пользователя @{user.username} (ID: {user.id})"
-                )
-        except TelegramNetworkError:
-            logging.warning(
-                f"⚠️ Сетевая ошибка при ответе на /help от @{user.username if user else 'unknown'}"
-            )
-
-    @router.message(Command("summary"))
-    async def summary_handler(message: Message) -> None:
-        """Команда для суммирования диалога"""
-        user = message.from_user
-        if not user:
-            return
-
-
-        # Проверка rate limit
-        rate_limit_error = rate_limit_check(user, is_admin=False)
-        if rate_limit_error:
-            try:
-                await message.reply(rate_limit_error)
-            except TelegramNetworkError:
-                logging.warning(
-                    f"⚠️ Сетевая ошибка при ответе на /summary от @{user.username if user else 'unknown'}"
-                )
-            return
-
-        limit = int(message.text.split(" ", 1)[1]) if message.text else 50
-        messages = get_messages(message.chat.id, limit=limit)
-        print("Messages: ")
-        print(messages)
-        text = "\n".join([f"{msg["username"]}: {msg["text"]}" for msg in messages])
-        print(text)
-
-        client = _create_genai_client()
-
-        prompt = "Суммируй весь диалог. Выдели только самое важное\r\n" + text
-        interaction = client.interactions.create(
-            model="gemini-3.5-flash", input=prompt
-        )
-
-        try:
-            msg = interaction.output_text if interaction.output_text else ""  # type: ignore[union-attr]
-            await message.reply(msg)
-            if user:
-                logging.info(
-                    f"📖 Вопрос от пользователя @{user.username} (ID: {user.id})"
-                )
-        except TelegramNetworkError:
-            logging.warning(
-                f"⚠️ Сетевая ошибка при ответе на /help от @{user.username if user else 'unknown'}"
-            )
-
 
     @router.message(Command("schedule"))
     async def schedule_handler(message: Message) -> None:
@@ -1803,6 +1731,172 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             action_name="reply to poll toggle success",
         )
 
+    def _refund_token(plan: CancellationPlan, chat_id: int, user_id: int) -> str:
+        # Кнопка действует только для автора и неизменившегося расчёта.
+        payload = repr((plan, chat_id, user_id)).encode()
+        return hashlib.blake2s(payload, digest_size=8).hexdigest()
+
+    @router.message(Command("cancel_game", "unskip"))
+    async def cancel_game_handler(message: Message, command: CommandObject) -> None:
+        user = message.from_user
+        admin_service: AdminService = dp.workflow_data["admin_service"]
+        if user is None or not await admin_service.is_admin(bot, user, message.chat.id):
+            return
+
+        async def reply(text: str) -> None:
+            await safe_reply(message, text, action_name=f"reply to /{command.command}")
+
+        today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        args = (command.args or "").split()
+        adding = command.command == "cancel_game"
+        if adding and not args:
+            names = {p["id"]: p["name"] for p in get_poll_templates()}
+            lines = []
+            for day, hall_id in get_game_skips():
+                if day >= today.isoformat():
+                    label = (
+                        "все залы"
+                        if hall_id is None
+                        else f"{names[hall_id]} (ID {hall_id})"
+                    )
+                    lines.append(f"• {day} — {label}")
+            await reply(
+                "📅 Предстоящие отмены (МСК):\n" + ("\n".join(lines) or "Нет отмен.")
+            )
+            return
+
+        try:
+            game_date = date.fromisoformat(args[0])
+            if game_date.isoformat() != args[0] or len(args) > 2:
+                raise ValueError
+            hall_id = int(args[1]) if len(args) == 2 else None
+        except (IndexError, ValueError):
+            await reply(
+                f"❌ Формат: /{command.command} YYYY-MM-DD [ID зала]. Дата по Москве."
+            )
+            return
+        if game_date < today and not adding:
+            await reply("❌ Нельзя восстановить прошедшую игру через /unskip.")
+            return
+
+        label = "все залы"
+        if hall_id is not None:
+            hall = _get_hall_by_id(hall_id)
+            if hall is None:
+                await reply("❌ Зал не найден. Проверьте ID через /hall.")
+                return
+            label = f"{hall['name']} (ID {hall_id})"
+
+        if adding:
+            plan = plan_cancellation(args[0], hall_id)
+            if plan is not None:
+                token = _refund_token(plan, message.chat.id, user.id)
+                keyboard = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="Отменить и зачислить",
+                                callback_data=f"cancel_game:{game_date}:{hall_id or 0}:{token}",
+                            )
+                        ]
+                    ]
+                )
+                await safe_reply(
+                    message,
+                    f"⚠️ Подтвердите отмену: {label}.\n{plan.summary()}\n"
+                    "Без подтверждения возврата нет. Если уже вернули деньги вручную, не нажимайте кнопку.",
+                    reply_markup=keyboard,
+                    action_name="preview closed game refunds",
+                )
+                return
+            if game_date < today and not get_regular_games_for_date(args[0], hall_id):
+                await reply(
+                    "На эту дату игр не найдено или они уже отменены. Балансы не изменены."
+                )
+                return
+
+        if hall_id is not None and (args[0], None) in get_game_skips():
+            await reply(
+                f"На {game_date} отменены все игры. Снять все отмены: /unskip {game_date}"
+            )
+            return
+
+        change = add_game_skip if adding else remove_game_skip
+        if not change(args[0], hall_id):
+            await reply("Эта отмена уже записана." if adding else "Такой отмены нет.")
+            return
+
+        await _refresh_hall_scheduler()
+        action = "Исключение добавлено" if adding else "Отмена снята"
+        text = f"✅ {action}: {game_date} (МСК) — {label}."
+        monthly = get_monthly_game_by_target_month(game_date.strftime("%Y-%m"))
+        if monthly and monthly["status"] == "closed":
+            text += "\n⚠️ Абонемент уже рассчитан. Списания не изменены."
+        if adding:
+            poll_service: PollService = dp.workflow_data["poll_service"]
+            notes = await poll_service.cancel_skipped_games(bot, args[0], hall_id)
+            if notes:
+                text += "\n" + "\n".join(notes)
+        else:
+            text += "\nУже остановленные опросы не открываются заново."
+        await reply(text)
+
+    @router.callback_query(lambda c: c.data and c.data.startswith("cancel_game:"))
+    async def confirm_game_refund(callback: CallbackQuery) -> None:
+        message = callback.message
+        if not isinstance(message, Message) or not callback.data:
+            return
+
+        async def reject(text: str) -> None:
+            await safe_answer_callback(
+                callback, text=text, show_alert=True, action_name="reject game refund"
+            )
+
+        admin_service: AdminService = dp.workflow_data["admin_service"]
+        user = callback.from_user
+        if not await admin_service.is_admin(bot, user, message.chat.id):
+            await reject("Недостаточно прав.")
+            return
+        try:
+            _, day, raw_id, token = callback.data.split(":")
+            hall_id = int(raw_id) or None
+            if day != date.fromisoformat(day).isoformat() or not raw_id.isdecimal():
+                raise ValueError
+        except ValueError:
+            await reject("Некорректная команда.")
+            return
+
+        plan = plan_cancellation(day, hall_id)
+        if plan is None or token != _refund_token(plan, message.chat.id, user.id):
+            await reject(
+                "Расчёт устарел или создан другим администратором. Повторите /cancel_game."
+            )
+            return
+        if not create_backup("cancel_game"):
+            await reject("Не удалось создать резервную копию. Балансы не изменены.")
+            return
+        try:
+            refund_closed_games_atomic(
+                day, hall_id, tuple(pid for pid, _ in plan.games), plan.refunds
+            )
+        except (sqlite3.Error, ValueError):
+            logging.getLogger(__name__).exception("Ошибка возврата за игры %s", day)
+            await reject("Не удалось выполнить отмену. Балансы не изменены.")
+            return
+
+        await _refresh_hall_scheduler()
+        poll_service: PollService = dp.workflow_data["poll_service"]
+        notes = await poll_service.cancel_skipped_games(bot, day, hall_id)
+        await safe_answer_callback(
+            callback, text="Отмена выполнена", action_name="confirm game refund"
+        )
+        await safe_edit_message_text(
+            message,
+            "\n".join(["✅ Игры отменены.", plan.summary(), *notes]),
+            reply_markup=None,
+            action_name="show refund results",
+        )
+
     @router.message(Command("hall"))
     async def hall_handler(message: Message, state: FSMContext) -> None:
         """Единая команда управления залами."""
@@ -1954,15 +2048,6 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
         await _ask_hall_step(message, state, next_step)
 
-    @router.message(Command("get_msg"))
-    async def get_message(message: Message) -> None:
-        messages = get_messages(message.chat.id)
-        print("Messages: ")
-        print(messages)
-        text = "\n".join([f"{msg["username"]}: {msg["text"]}" for msg in messages])
-        print(text)
-        await message.reply(text)
-
     @router.message(HallWizard.name)
     @router.message(HallWizard.place)
     @router.message(HallWizard.game_day)
@@ -2072,7 +2157,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
     @router.message(Command("open_monthly"))
     async def open_monthly_handler(message: Message) -> None:
-        """Тест: вручную открыть месячный опрос на абонемент (только для администратора)."""
+        """Вручную открывает абонемент на явно указанный месяц."""
         user = message.from_user
         if user is None:
             return
@@ -2082,35 +2167,88 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if not is_admin:
             return
 
+        command_parts = (message.text or "").split()
+        if len(command_parts) != 2:
+            await safe_reply(
+                message,
+                "❌ Укажите месяц абонемента: <code>/open_monthly YYYY-MM</code>\n"
+                "Например: <code>/open_monthly 2026-09</code>",
+                parse_mode="HTML",
+                action_name="reply to /open_monthly usage",
+            )
+            return
+
+        target_month = command_parts[1]
+        try:
+            parsed_target_month = datetime.strptime(target_month, "%Y-%m")
+        except ValueError:
+            parsed_target_month = None
+        if (
+            parsed_target_month is None
+            or parsed_target_month.strftime("%Y-%m") != target_month
+        ):
+            await safe_reply(
+                message,
+                "❌ Неверный месяц. Используйте формат <code>YYYY-MM</code>, "
+                "например <code>2026-09</code>.",
+                parse_mode="HTML",
+                action_name="reply to /open_monthly invalid month",
+            )
+            return
+
+        existing_game = get_monthly_game_by_target_month(target_month)
+        if existing_game is not None:
+            await safe_reply(
+                message,
+                f"ℹ️ Опрос на <code>{target_month}</code> уже существует "
+                f"(статус: <code>{escape_html(str(existing_game.get('status', 'unknown')))}</code>), "
+                "повторное открытие запрещено.",
+                parse_mode="HTML",
+                action_name="reply to /open_monthly duplicate target",
+            )
+            return
+
+        if get_open_monthly_game() is not None:
+            await safe_reply(
+                message,
+                "ℹ️ Другой месячный опрос уже открыт.",
+                action_name="reply to /open_monthly already open",
+            )
+            return
+
         poll_service: PollService = dp.workflow_data["poll_service"]
-        if poll_service.build_monthly_subscription_poll_spec() is None:
+        if poll_service.build_monthly_subscription_poll_spec(target_month) is None:
             await safe_reply(
                 message,
                 "❌ Нет платных залов. Добавьте опросы с cost > 0 в БД.",
                 action_name="reply to /open_monthly missing halls",
             )
             return
-        if get_open_monthly_game() is not None:
+
+        bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
+        if not bot_state_service.is_enabled():
             await safe_reply(
                 message,
-                "ℹ️ Месячный опрос уже открыт.",
-                action_name="reply to /open_monthly already open",
+                "❌ Бот выключен. Сначала используйте /start.",
+                action_name="reply to /open_monthly bot disabled",
             )
             return
 
-        bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
         chat_id = bot_state_service.get_chat_id()
         new_chat_id = await poll_service.open_monthly_subscription_poll(
             bot,
             chat_id,
-            bot_state_service.is_enabled(),
+            True,
+            target_month,
         )
         if new_chat_id != chat_id:
             bot_state_service.set_chat_id(new_chat_id)
 
         await safe_reply(
             message,
-            "✅ Месячный опрос открыт. Проголосуйте, затем используйте /close_monthly для закрытия.",
+            f"✅ Месячный опрос на <code>{target_month}</code> открыт. "
+            "После голосования используйте /close_monthly.",
+            parse_mode="HTML",
             action_name="reply to /open_monthly success",
         )
 
@@ -2131,12 +2269,16 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if monthly_game is None:
             await safe_reply(
                 message,
-                "❌ Нет активного опроса. Сначала откройте месячный опрос: /open_monthly",
+                "❌ Нет активного опроса. Сначала откройте месячный опрос: "
+                "/open_monthly YYYY-MM",
                 action_name="reply to /close_monthly missing poll",
             )
             return
 
         await poll_service.close_poll(bot, str(monthly_game["poll_id"]))
+        scheduler: AsyncIOScheduler = dp.workflow_data["scheduler"]
+        bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
+        refresh_scheduler(scheduler, bot, bot_state_service, poll_service)
         await safe_reply(
             message,
             "✅ Месячный опрос закрыт. Расчёт абонемента выполнен.",
@@ -2399,8 +2541,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
     async def _handle_hall_payment(message: Message, user: User) -> None:
         """Обработка команды /pay Оплата зала."""
-        current_month = datetime.now().strftime("%Y-%m")
+        current_month = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%Y-%m")
         unpaid = get_unpaid_halls(current_month)
+        skips = get_game_skips()
 
         if not unpaid:
             await safe_reply(
@@ -2417,9 +2560,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             poll_template_id = int(hall["id"])
             hall_name = str(hall.get("name", ""))
             cost_per_game = int(hall.get("cost_per_game", 0) or 0)
-            games_in_month = count_games_in_month(
-                str(hall.get("game_day", "*") or "*"), current_month
-            )
+            games_in_month, _ = monthly_game_schedule(hall, current_month, skips)
+            if not games_in_month:
+                continue
             monthly_rent = cost_per_game * games_in_month
             place = str(hall.get("place", ""))
             label = f"{hall_name}"
@@ -2434,6 +2577,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         fund = get_fund_balance()
         lines.append(f"\n🏦 Касса: <b>{fund} ₽</b>")
+        if not keyboard:
+            await safe_reply(message, "Нет игр к оплате.", action_name="no games to pay")
+            return
         lines.append("\nВыберите зал для оплаты:")
 
         reply_markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -2512,9 +2658,104 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 action_name="reply to /restore update failure",
             )
 
+    async def _rename_player(message: Message, payload: str) -> None:
+        usage = (
+            "✏️ <b>Переименование игрока</b>\n\n"
+            "<code>/player rename PLAYER Новое имя</code>\n"
+            "PLAYER: ID, @username или часть имени без пробелов.\n"
+            "В ответ на сообщение игрока: <code>/player rename Новое имя</code>\n\n"
+            "Меняется только отображаемое имя, не Telegram username."
+        )
+        target_user = (
+            message.reply_to_message.from_user if message.reply_to_message else None
+        )
+        if target_user:
+            new_fullname = payload.strip()
+            if not new_fullname:
+                await safe_reply(
+                    message,
+                    usage,
+                    parse_mode="HTML",
+                    action_name="reply to /player rename usage",
+                )
+                return
+            player = get_player_info(target_user.id) or {"id": target_user.id}
+        else:
+            parts = payload.split(maxsplit=1)
+            if len(parts) < 2:
+                await safe_reply(
+                    message,
+                    usage,
+                    parse_mode="HTML",
+                    action_name="reply to /player rename usage",
+                )
+                return
+            query, new_fullname = parts[0], parts[1].strip()
+            if query.isdigit():
+                player = get_player_info(int(query))
+            else:
+                clean_query = query.lstrip("@")
+                players = find_player_by_name(clean_query) if clean_query else []
+                if len(players) > 1:
+                    lines = [
+                        "❓ Найдено несколько игроков. Повторите команду с ID нужного игрока:",
+                    ]
+                    lines.extend(
+                        f"• <code>{p['id']}</code> — {format_player_link(p)}"
+                        for p in players[:10]
+                    )
+                    await safe_reply(
+                        message,
+                        "\n".join(lines),
+                        parse_mode="HTML",
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        action_name="reply to /player rename ambiguity",
+                    )
+                    return
+                player = players[0] if players else None
+            if player is None:
+                await safe_reply(
+                    message,
+                    f"❌ Игрок '{escape_html(query)}' не найден.",
+                    parse_mode="HTML",
+                    action_name="reply to /player rename missing player",
+                )
+                return
+
+        player_id = int(player["id"])
+        create_backup("player_rename_command")
+        if target_user:
+            ensure_player(
+                user_id=target_user.id,
+                name=target_user.username,
+                fullname=target_user.full_name,
+            )
+        if not rename_player(player_id, new_fullname):
+            await safe_reply(
+                message,
+                "❌ Не удалось переименовать игрока.",
+                action_name="reply to /player rename failure",
+            )
+            return
+
+        player["fullname"] = new_fullname
+        await safe_reply(
+            message,
+            f"✅ Игрок переименован: {format_player_link(player)}.",
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            action_name="reply to /player rename success",
+        )
+        logging.getLogger(__name__).info(
+            "✏️ Админ %s переименовал игрока %s в %r",
+            message.from_user.id if message.from_user else None,
+            player_id,
+            new_fullname,
+        )
+
     @router.message(Command("player"))
     async def player_handler(message: Message) -> None:
-        """Команда для подробного вывода информации об игроках (только для администратора)."""
+        """Информация об игроках и переименование (только для администратора)."""
         user = message.from_user
         if user is None:
             return
@@ -2529,6 +2770,11 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         args = message.text.split()
+
+        if len(args) >= 2 and args[1].lower() == "rename":
+            parts = message.text.split(maxsplit=2)
+            await _rename_player(message, parts[2] if len(parts) > 2 else "")
+            return
 
         # 1. Ответ на сообщение — показать одного игрока
         if message.reply_to_message and message.reply_to_message.from_user:
@@ -2659,18 +2905,27 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             lines.append(
                 f"• {link} — {balance} ₽, абонемент: {subscriptions}, мяч: {ball}{guest}"
             )
-        text = "\n".join(lines)
-        if len(text) > 4000:
-            text = (
-                "\n".join(lines[:1] + lines[1:81]) + "\n\n… и ещё (показаны первые 80)."
-            )
-        await safe_reply(
-            message,
-            text,
-            parse_mode="HTML",
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-            action_name="reply to /player list",
-        )
+        texts = [lines[0]]
+        # Считаем и HTML-разметку в UTF-16, оставляя запас до лимита Telegram.
+        text_length = len(lines[0].encode("utf-16-le")) // 2
+        for line in lines[1:]:
+            line_length = len(line.encode("utf-16-le")) // 2
+            if text_length + 1 + line_length > 4000:
+                texts.append(line)
+                text_length = line_length
+            else:
+                texts[-1] += "\n" + line
+                text_length += 1 + line_length
+
+        for text in texts:
+            if not await safe_reply(
+                message,
+                text,
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                action_name="reply to /player list",
+            ):
+                return
 
     def _format_guest_usage() -> str:
         return (
@@ -3345,9 +3600,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         poll_name = str(hall["name"])
 
         cost_per_game = int(hall.get("cost_per_game", 0) or 0)
-        games_in_month = count_games_in_month(
-            str(hall.get("game_day", "*") or "*"), month
-        )
+        games_in_month, _ = monthly_game_schedule(hall, month, get_game_skips())
         monthly_rent = cost_per_game * games_in_month
         if monthly_rent <= 0:
             await safe_answer_callback(
@@ -3458,6 +3711,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         )
         voted_at = datetime.now(UTC).isoformat()
         is_guest = await _is_guest_vote(data.chat_id, user.id)
+        if not poll_service.has_poll(poll_id):
+            return
 
         # Обновляем список голосующих
         yes_voters = poll_service.update_voters(
@@ -3481,40 +3736,6 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         # Сохраняем текущее состояние опросов для восстановления после перезапуска
         poll_service.persist_state()
-
-    @router.message()
-    async def log_any_message(message: Message) -> None:
-        """Логирует все входящие сообщения и их message_id."""
-        if not message.from_user:
-            return
-        user: User = message.from_user
-        username = f"@{user.username}" if user and user.username else "unknown"
-        user_id = user.id
-
-        custom_emoji_ids = [
-            e.custom_emoji_id
-            for e in (message.entities or [])
-            if e.type == "custom_emoji" and e.custom_emoji_id
-        ]
-
-        logging.debug(
-            "📨 Сообщение: id=%s, chat_id=%s, от=%s (ID: %s), тип=%s, текст=%r, custom_emoji_ids=%s",
-            message.message_id,
-            message.chat.id,
-            username,
-            user_id,
-            message.content_type,
-            message.text or "",
-            custom_emoji_ids or None,
-        )
-
-        insert_message(
-            message.message_id,
-            message.chat.id,
-            user_id,
-            message.text or "",
-            int(message.date.timestamp())
-        )
 
     # Регистрируем роутер в диспетчере
     dp.include_router(router)

@@ -1,6 +1,6 @@
 """Тесты для обработчиков команд."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,9 +8,11 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import CallbackQuery, Chat, Message, PollAnswer, Update
 
 from src.db import (
+    add_game_skip,
     close_game,
     create_game,
     ensure_player,
+    get_game_skips,
     get_player_info,
     get_poll_templates,
     init_db,
@@ -1692,6 +1694,85 @@ class TestPollAnswerHandler:
 
 @pytest.mark.asyncio
 class TestMonthlyAndStatsHandlers:
+    async def test_game_skip_commands(
+        self, admin_user, regular_user, admin_service, temp_db
+    ):
+        hall_id = save_poll_template({"name": "Академия", "message": "Игра?"})
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher(
+            admin_service=admin_service,
+            scheduler=MagicMock(),
+            bot_state_service=MagicMock(),
+            poll_service=PollService(),
+        )
+        register_handlers(dp, bot)
+
+        async def send(text, user=admin_user):
+            message = Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                from_user=user,
+                text=text,
+                chat=Chat(id=-1001234567890, type="supergroup"),
+            )
+            await dp.feed_update(bot, Update(update_id=1, message=message))
+
+        with patch("src.handlers.refresh_scheduler") as refresh:
+            await send("/cancel_game 2099-01-01", regular_user)
+            await send("/cancel_game 2099-02-30")
+            await send("/cancel_game 2099-01-01 9999")
+            await send("/cancel_game 2000-01-01")
+            assert get_game_skips() == []
+            with patch(
+                "src.handlers.get_monthly_game_by_target_month",
+                return_value={"status": "closed"},
+            ):
+                await send(f"/cancel_game 2099-01-01 {hall_id}")
+            assert "Списания не изменены" in bot.call_args.args[0].text
+            assert get_game_skips() == [("2099-01-01", hall_id)]
+            await send("/cancel_game")
+            assert "2099-01-01 — Академия" in bot.call_args.args[0].text
+            await send(f"/unskip 2099-01-01 {hall_id}")
+            assert get_game_skips() == []
+            await send("/cancel_game 2099-01-01")
+            await send("/cancel_game 2099-01-01")
+            assert get_game_skips() == [("2099-01-01", None)]
+            await send("/unskip 2099-01-01")
+            assert get_game_skips() == []
+            assert refresh.call_count == 4
+
+    async def test_hall_payment_rechecks_game_skips(
+        self, admin_user, admin_service, temp_db
+    ):
+        hall_id = save_poll_template(
+            {
+                "name": "Академия",
+                "message": "Игра?",
+                "game_day": "fri",
+                "cost_per_game": 1500,
+            }
+        )
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher(admin_service=admin_service)
+        register_handlers(dp, bot)
+        callback = CallbackQuery(
+            id="pay",
+            from_user=admin_user,
+            chat_instance="chat",
+            data=f"hall_pay:{hall_id}:2027-01",
+            message=Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                chat=Chat(id=-1001234567890, type="supergroup"),
+            ),
+        )
+        add_game_skip("2027-01-01", hall_id)
+        with patch(
+            "src.handlers.record_hall_payment_atomic", return_value="success"
+        ) as pay:
+            await dp.feed_update(bot, Update(update_id=1, callback_query=callback))
+        pay.assert_called_once_with(admin_user.id, hall_id, "2027-01", 6000, "Академия")
+
     async def test_open_monthly_uses_poll_service_open_method(
         self, admin_user, admin_service, temp_db
     ):
@@ -1721,15 +1802,92 @@ class TestMonthlyAndStatsHandlers:
             date=datetime.now(),
             chat=chat,
             from_user=admin_user,
-            text="/open_monthly",
+            text="/open_monthly 2026-09",
         )
         await dp.feed_update(bot, Update(update_id=1, message=message))
 
+        poll_service.build_monthly_subscription_poll_spec.assert_called_once_with(
+            "2026-09"
+        )
         poll_service.open_monthly_subscription_poll.assert_called_once_with(
             bot,
             -1001234567890,
             True,
+            "2026-09",
         )
+
+    async def test_open_monthly_requires_explicit_valid_target_month(
+        self, admin_user, admin_service, temp_db
+    ):
+        init_db()
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher()
+        poll_service = PollService()
+        poll_service.open_monthly_subscription_poll = AsyncMock()
+        dp.workflow_data.update(
+            {
+                "admin_service": admin_service,
+                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "poll_service": poll_service,
+            }
+        )
+        register_handlers(dp, bot)
+        chat = Chat(id=-1001234567890, type="supergroup")
+
+        for update_id, text in enumerate(
+            ("/open_monthly", "/open_monthly 2026-13", "/open_monthly 2026-9"),
+            start=1,
+        ):
+            message = Message(
+                message_id=update_id,
+                date=datetime.now(),
+                chat=chat,
+                from_user=admin_user,
+                text=text,
+            )
+            await dp.feed_update(bot, Update(update_id=update_id, message=message))
+
+        poll_service.open_monthly_subscription_poll.assert_not_awaited()
+
+    async def test_open_monthly_rejects_duplicate_target_month(
+        self, admin_user, admin_service, temp_db
+    ):
+        init_db()
+        create_game(
+            poll_id="monthly-existing",
+            kind="monthly_subscription",
+            status="closed",
+            poll_template_id=None,
+            poll_name_snapshot="monthly_subscription",
+            question_snapshot="Абонемент?",
+            chat_id=-1001234567890,
+            poll_message_id=1,
+            opened_at="2026-08-31T19:00:00+00:00",
+            target_month_snapshot="2026-09",
+        )
+        bot = AsyncMock(spec=Bot)
+        dp = Dispatcher()
+        poll_service = PollService()
+        poll_service.open_monthly_subscription_poll = AsyncMock()
+        dp.workflow_data.update(
+            {
+                "admin_service": admin_service,
+                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "poll_service": poll_service,
+            }
+        )
+        register_handlers(dp, bot)
+        message = Message(
+            message_id=1,
+            date=datetime.now(),
+            chat=Chat(id=-1001234567890, type="supergroup"),
+            from_user=admin_user,
+            text="/open_monthly 2026-09",
+        )
+
+        await dp.feed_update(bot, Update(update_id=1, message=message))
+
+        poll_service.open_monthly_subscription_poll.assert_not_awaited()
 
     async def test_close_monthly_uses_open_monthly_game(
         self, admin_user, admin_service, temp_db
@@ -1751,11 +1909,13 @@ class TestMonthlyAndStatsHandlers:
         dp = Dispatcher()
         poll_service = PollService()
         poll_service.close_poll = AsyncMock()
+        scheduler = MagicMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
                 "bot_state_service": BotStateService(default_chat_id=-1001234567890),
                 "poll_service": poll_service,
+                "scheduler": scheduler,
             }
         )
         register_handlers(dp, bot)
@@ -1768,8 +1928,15 @@ class TestMonthlyAndStatsHandlers:
             from_user=admin_user,
             text="/close_monthly",
         )
-        await dp.feed_update(bot, Update(update_id=1, message=message))
+        with patch("src.handlers.refresh_scheduler") as refresh_scheduler_mock:
+            await dp.feed_update(bot, Update(update_id=1, message=message))
         poll_service.close_poll.assert_called_once_with(bot, "monthly-1")
+        refresh_scheduler_mock.assert_called_once_with(
+            scheduler,
+            bot,
+            dp.workflow_data["bot_state_service"],
+            poll_service,
+        )
 
     async def test_stats_summary_command(self, admin_user, admin_service, temp_db):
         init_db()

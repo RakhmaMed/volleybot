@@ -14,15 +14,16 @@ from src.services import AdminService
 
 
 @pytest.fixture(autouse=True)
-def temp_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Изолирует SQLite базу для каждого теста."""
+def temp_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Оба API должны открывать один и тот же временный файл, а не рабочую БД."""
     db_path = tmp_path / "volleybot.db"
     monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(db_path))
+    return db_path
 
 
 @pytest.fixture
-def test_db(tmp_path: Path) -> Iterator[DB]:
-    database = DB(str(tmp_path / "volleybot.db"), logging.getLogger(__name__))
+def test_db(temp_db: Path) -> Iterator[DB]:
+    database = DB(str(temp_db), logging.getLogger(__name__))
     _create_fund_balance(database, 0)
     try:
         yield database

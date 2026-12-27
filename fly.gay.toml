@@ -1,0 +1,30 @@
+app = 'volgaybot'
+primary_region = 'arn'
+
+[build]
+
+[env]
+  WEBHOOK_HOST = "https://volgaybot.fly.dev"
+  WEBHOOK_PATH = "/volgay_webhook"
+  TRUST_PROXY = "true"
+  MIN_PLAYERS = "12"
+  MAX_PLAYERS = "18"
+  RESERVE_PLAYERS = "3"
+  SCHEDULER_TIMEZONE = "Europe/Moscow"
+
+[http_service]
+  internal_port = 8443
+  force_https = true
+  auto_stop_machines = 'off'
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ['app']
+
+[[vm]]
+  memory = '256mb'
+  cpus = 1
+  memory_mb = 256
+
+[mounts]
+  source = "volleybot_data"
+  destination = "/app/data"

@@ -240,6 +240,16 @@ class PollCreationSpec:
     cost_snapshot: int = 0
     cost_per_game_snapshot: int = 0
     target_month_snapshot: str | None = None
+    game_date: str | None = None  # Дата игры в Москве (YYYY-MM-DD)
+
+
+@dataclass(frozen=True)
+class GameRefund:
+    poll_id: str
+    player_id: int
+    amount: int
+    subscription_id: int | None = None  # Транзакция исходного списания за абонемент
+    previously_returned: int = 0
 
 
 # ── Результаты расчёта абонемента ────────────────────────────────────────────
@@ -256,6 +266,7 @@ class HallBreakdown:
     monthly_rent: int
     num_subs: int
     per_person: int  # Единая цена абонемента за 1 зал, 0 если нет подписчиков
+    skipped_dates: tuple[str, ...] = ()
 
 
 @dataclass
@@ -279,13 +290,3 @@ class SubscriptionResult:
     projected_savings: int = 0       # Прогноз казны на конец месяца
     # Цена абонемента по количеству выбранных залов: hall_count -> price.
     tier_prices: dict[int, int] = field(default_factory=dict)
-
-# --- Message Types ---
-
-class MessageRecord(TypedDict):
-    message_id: int
-    chat_id: int
-    user_id: int
-    text: str
-    date: int
-    username: str

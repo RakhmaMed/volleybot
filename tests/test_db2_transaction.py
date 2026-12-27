@@ -6,7 +6,6 @@ from src.db2 import (
     DB,
     add_transaction,
     get_fund_balance,
-    insert_message,
     insert_player,
     load_state,
     save_state,
@@ -49,18 +48,17 @@ def test_load_state_returns_default_for_nonexistent_key_with_default(test_db: DB
     result = load_state(test_db, "nonexistent_key", default=42)
     assert result.unwrap() == 42
 
-# Больше не нужен этот тест. Переписать с использованием атомарного варианта
+
 def test_result_returning_operations_commit(test_db: DB) -> None:
+    """Отдельные записи в историю платежей и кассу завершают свои транзакции."""
     assert insert_player(test_db, 1) == Success(None)
     assert add_transaction(test_db, 1, 100, "Пополнение") == Success(None)
     assert update_fund_balance(test_db, 100) == Success(None)
     assert get_fund_balance(test_db) == Success(100)
-    assert insert_message(test_db, 10, 20, 1, "Сообщение", 30) == Success(None)
+
     assert not test_db.conn.in_transaction
 
     transaction_count = test_db.conn.execute(
         "SELECT COUNT(*) FROM transactions"
     ).fetchone()[0]
-    message_count = test_db.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     assert transaction_count == 1
-    assert message_count == 1

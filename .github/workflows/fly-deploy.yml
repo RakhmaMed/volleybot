@@ -5,14 +5,27 @@ on:
   push:
     branches:
       - main
+permissions:
+  contents: read
+
 jobs:
   deploy:
-    name: Deploy app
+    name: Deploy ${{ matrix.app }}
     runs-on: ubuntu-latest
-    concurrency: deploy-group    # optional: ensure only one action runs at a time
+    concurrency: fly-deploy-${{ matrix.app }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: volleybot
+            config: fly.toml
+            token_secret: FLY_API_TOKEN
+          - app: volgaybot
+            config: fly.gay.toml
+            token_secret: FLY_API_TOKEN_VOLGAYBOT    # optional: ensure only one action runs at a time
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only
+      - run: flyctl deploy --remote-only --config "${{ matrix.config }}"
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_API_TOKEN: ${{ secrets[matrix.token_secret] }}

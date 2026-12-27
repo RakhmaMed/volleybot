@@ -13,6 +13,7 @@ from src.services.poll_service import (
     SAFETY_K,
     SAVINGS_BUFFER,
     SINGLE_GAME_PRICE,
+    PollService,
 )
 from src.services.poll_service import (
     calculate_subscription as _calculate_subscription,
@@ -60,6 +61,43 @@ def _make_poll(
         cost=cost,
         cost_per_game=cost_per_game,
     )
+
+
+def test_january_skips_affect_rent_and_singles_once_per_game():
+    hall = _make_poll("Пятница", cost_per_game=1500, game_day="fri")
+    result = _calculate_subscription(
+        [hall],
+        {},
+        "2027-01",
+        game_skips=[
+            ("2027-01-01", None),
+            ("2027-01-01", 1),
+            ("2027-01-08", 2),
+            ("2027-01-09", None),
+            ("2026-12-25", None),
+        ],
+    )
+    row = result.paid_polls[0]
+    assert row.games_in_month == 4
+    assert row.monthly_rent == 6000
+    assert result.expected_singles_income == round(
+        4 * AVG_SINGLES_PER_GAME * SINGLE_GAME_PRICE * SAFETY_K
+    )
+    assert "Отменены игры: 2027-01-01" in PollService._format_hall_summary(result)
+
+
+def test_all_games_skipped_excludes_hall_even_after_voting():
+    hall = _make_poll("Пятница", cost_per_game=1500, game_day="thu")
+    hall["game_hour_utc"] = 22  # Пятница в Москве
+    result = _calculate_subscription(
+        [hall],
+        {"Пятница": {101}},
+        "2027-01",
+        game_skips=[(f"2027-01-{day:02}", 1) for day in (1, 8, 15, 22, 29)],
+    )
+    assert result.paid_polls == []
+    assert result.subscriber_charges == []
+    assert result.expected_singles_income == 0
 
 
 # ── Пустые / граничные входные данные ────────────────────────────────────────

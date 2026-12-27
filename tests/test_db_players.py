@@ -1,6 +1,11 @@
+import sqlite3
+from unittest.mock import patch
+
+import pytest
 from aiogram.types import User
 from returns.result import Failure
 
+from src import db
 from src.db2 import (
     DB,
     ensure_player,
@@ -241,6 +246,64 @@ class TestGetPlayerInfo:
         """get_player_info возвращает None для несуществующего игрока."""
         # <Failure: NotFound(entity='player', key=99999)>
         assert get_player_info(test_db, 99999) == Failure(NotFound(entity="player", key=99999))
+
+
+class TestRenamePlayer:
+    """Команда /player rename пока работает через src.db, не через фикстуру DB2."""
+
+    def test_rename_preserves_other_fields_and_survives_ensure_player(self):
+        db.init_db()
+        db.ensure_player(42, "player42", "Old Name")
+        with db._connect() as conn:
+            conn.execute(
+                "UPDATE players SET balance = 300, ball_donate = 1, is_guest = 1, "
+                "updated_at = '2000-01-01 00:00:00' WHERE id = 42"
+            )
+            conn.commit()
+
+        assert db.rename_player(42, "  Иван Петров  ") is True
+        with db._connect() as conn:
+            updated_at = conn.execute(
+                "SELECT updated_at FROM players WHERE id = 42"
+            ).fetchone()[0]
+        assert updated_at != "2000-01-01 00:00:00"
+
+        # Новый голос приносит имя из Telegram, но не должен затереть ручное.
+        db.ensure_player(42, "player42", "Telegram Name")
+        assert db.get_player_info(42) == {
+            "id": 42,
+            "name": "player42",
+            "fullname": "Иван Петров",
+            "ball_donate": True,
+            "is_guest": True,
+            "balance": 300,
+        }
+
+    @pytest.mark.parametrize("fullname", ["", "  ", "\t\n"])
+    def test_rename_rejects_blank_name(self, fullname):
+        db.init_db()
+        db.ensure_player(42, "player42", "Old Name")
+
+        assert db.rename_player(42, fullname) is False
+        assert db.get_player_info(42)["fullname"] == "Old Name"
+
+    def test_rename_missing_player_does_not_create_one(self):
+        db.init_db()
+
+        assert db.rename_player(99999, "New Name") is False
+        assert db.get_player_info(99999) is None
+
+    def test_rename_stores_special_characters_literally(self):
+        db.init_db()
+        db.ensure_player(42, "player42", "Old Name")
+        fullname = "O'Connor <Иван> & друзья"
+
+        assert db.rename_player(42, fullname) is True
+        assert db.get_player_info(42)["fullname"] == fullname
+
+    def test_rename_returns_false_on_database_error(self):
+        with patch("src.db._connect", side_effect=sqlite3.OperationalError("failed")):
+            assert db.rename_player(42, "New Name") is False
 
 
 class TestTogglePlayerBallDonate:

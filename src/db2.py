@@ -29,7 +29,6 @@ from .types import (
     InvalidData,
     InvariantViolation,
     JsonValue,
-    MessageRecord,
     NotFound,
     Player,
     PlayerStats,
@@ -60,7 +59,6 @@ EXPECTED_BUSINESS_TABLES = {
     "games",
     "game_participants",
     "monthly_poll_votes",
-    "messages"
 }
 
 EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
@@ -136,13 +134,6 @@ EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
         "option_ids_json",
         "updated_at",
     },
-    "messages": {
-        "message_id",
-        "chat_id",
-        "user_id",
-        "text",
-        "date",
-    }
 }
 
 EXPECTED_PRIMARY_KEYS: dict[str, list[str]] = {
@@ -494,18 +485,6 @@ def _create_current_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS messages (
-            message_id INTEGER NOT NULL,
-            chat_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            text TEXT NOT NULL,
-            date INTEGER NOT NULL DEFAULT (unixepoch()),
-            PRIMARY KEY (message_id, chat_id)
-        )
-        """
-    )
     _create_indexes(conn)
 
 
@@ -571,12 +550,6 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         ON game_participants(game_poll_id, roster_bucket, sort_order)
         """
     )
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_messages_chat_created_at
-        ON messages(chat_id, date DESC)
-        """
-    )
 
 
 def _ensure_current_schema(conn: sqlite3.Connection) -> None:
@@ -586,6 +559,8 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
     }
+    # Проверяем только игровую схему. В старых файлах могут быть и другие
+    # таблицы с данными, которые нельзя удалять при открытии базы.
     existing_business_tables = existing_tables & EXPECTED_BUSINESS_TABLES
     if not existing_business_tables:
         _create_current_schema(conn)
@@ -2108,61 +2083,6 @@ def get_player_stats(
         ),
         bind(build_stats),
     )
-
-# --- Messages
-
-@query
-def get_messages(
-    db: DB,
-    chat_id: int,
-    limit: int = 100,
-) -> DBResult[list[MessageRecord]]:
-    rows = db.conn.execute(
-        """
-        SELECT
-            m.message_id,
-            m.chat_id,
-            m.user_id,
-            m.text,
-            m.date,
-            COALESCE(p.name, 'unknown') AS username
-        FROM messages m
-        LEFT JOIN players p ON m.user_id = p.id
-        WHERE m.chat_id = ?
-        ORDER BY m.date DESC
-        LIMIT ?
-        """,
-        (chat_id, limit),
-    ).fetchall()
-    return Success([
-        {
-            "message_id": int(row["message_id"]),
-            "chat_id": int(row["chat_id"]),
-            "user_id": int(row["user_id"]),
-            "text": str(row["text"]),
-            "date": int(row["date"]),
-            "username": str(row["username"]),
-        }
-        for row in rows
-    ])
-
-@transactional
-def insert_message(
-    db: DB,
-    message_id: int,
-    chat_id: int,
-    user_id: int,
-    text: str,
-    date: int,
-) -> DBResult[None]:
-    db.conn.execute(
-        """
-        INSERT INTO messages (message_id, chat_id, user_id, text, date)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (message_id, chat_id, user_id, text, date),
-    )
-    return Success(None)
 
 
 # --- For test purposes only ---

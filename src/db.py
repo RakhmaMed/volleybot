@@ -13,14 +13,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from .types import PollTemplate
-from .utils import normalize_telegram_username
+from .types import GameRefund, PollTemplate
+from .utils import next_game_moscow, normalize_telegram_username
 
 # Ключи хранения в kv_store
 BOT_STATE_KEY = "bot_state"
 POLL_STATE_KEY = "poll_state"
 FUND_BALANCE_KEY = "fund_balance"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 BACKUP_RETENTION_DAYS = 10
 
 
@@ -213,6 +213,9 @@ def _create_current_schema(conn: sqlite3.Connection) -> None:
             player_id INTEGER NOT NULL,
             amount INTEGER NOT NULL,
             description TEXT,
+            subscription_json TEXT,
+            refund_poll_id TEXT,
+            refund_subscription_id INTEGER,
             poll_template_id INTEGER,
             poll_name_snapshot TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -299,22 +302,31 @@ def _create_current_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS messages (
-            message_id INTEGER NOT NULL,
-            chat_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            text TEXT NOT NULL,
-            date INTEGER NOT NULL DEFAULT (unixepoch()),
-            PRIMARY KEY (message_id, chat_id)
-        )
-        """
-    )
+    _create_game_skips_table(conn)
     _create_indexes(conn)
 
 
+def _create_game_skips_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS game_skips (
+            game_date TEXT NOT NULL,
+            poll_template_id INTEGER REFERENCES poll_templates(id) ON DELETE CASCADE,
+            UNIQUE(game_date, poll_template_id)
+        )
+        """
+    )
+    # SQLite считает NULL различными в составном UNIQUE.
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_game_skips_global
+        ON game_skips(game_date) WHERE poll_template_id IS NULL
+        """
+    )
+
+
 EXPECTED_BUSINESS_TABLES = {
+    "game_skips",
     "poll_templates",
     "poll_subscriptions",
     "transactions",
@@ -322,10 +334,10 @@ EXPECTED_BUSINESS_TABLES = {
     "games",
     "game_participants",
     "monthly_poll_votes",
-    "messages"
 }
 
 EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
+    "game_skips": {"game_date", "poll_template_id"},
     "poll_templates": {
         "id",
         "name",
@@ -349,6 +361,9 @@ EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
         "player_id",
         "amount",
         "description",
+        "subscription_json",
+        "refund_poll_id",
+        "refund_subscription_id",
         "poll_template_id",
         "poll_name_snapshot",
         "created_at",
@@ -398,13 +413,6 @@ EXPECTED_TABLE_COLUMNS: dict[str, set[str]] = {
         "option_ids_json",
         "updated_at",
     },
-    "messages": {
-        "message_id",
-        "chat_id",
-        "user_id",
-        "text",
-        "date",
-    }
 }
 
 EXPECTED_PRIMARY_KEYS: dict[str, list[str]] = {
@@ -419,14 +427,17 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
     }
+    # Проверяем только игровую схему. В старых файлах могут быть и другие
+    # таблицы с данными, которые нельзя удалять при открытии базы.
     existing_business_tables = existing_tables & EXPECTED_BUSINESS_TABLES
     if not existing_business_tables:
         _create_current_schema(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return
 
-    if existing_business_tables != EXPECTED_BUSINESS_TABLES:
-        missing = sorted(EXPECTED_BUSINESS_TABLES - existing_business_tables)
+    # В существующих БД версии 9 таблица исключений может отсутствовать.
+    missing = sorted(EXPECTED_BUSINESS_TABLES - existing_business_tables - {"game_skips"})
+    if missing:
         present = sorted(existing_business_tables)
         raise sqlite3.DatabaseError(
             "Incompatible DB schema: partial business schema detected; "
@@ -444,6 +455,19 @@ def _ensure_current_schema(conn: sqlite3.Connection) -> None:
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Применяет совместимые миграции поверх предыдущей актуальной схемы."""
+    _create_game_skips_table(conn)
+    for column, sql_type in (
+        ("subscription_json", "TEXT"),
+        ("refund_poll_id", "TEXT"),
+        ("refund_subscription_id", "INTEGER"),
+    ):
+        _ensure_column(
+            conn,
+            "transactions",
+            column,
+            f"ALTER TABLE transactions ADD COLUMN {column} {sql_type}",
+        )
+    _create_refund_index(conn)
     _ensure_column(
         conn,
         "players",
@@ -498,8 +522,18 @@ def _validate_schema_strict(conn: sqlite3.Connection) -> list[str]:
     return mismatches
 
 
+def _create_refund_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_refund
+        ON transactions(refund_poll_id, player_id) WHERE refund_poll_id IS NOT NULL
+        """
+    )
+
+
 def _create_indexes(conn: sqlite3.Connection) -> None:
     """Создаёт индексы для актуальной схемы."""
+    _create_refund_index(conn)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_poll_subscriptions_user_id ON poll_subscriptions(user_id)"
     )
@@ -558,12 +592,6 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_game_participants_game_bucket_sort
         ON game_participants(game_poll_id, roster_bucket, sort_order)
-        """
-    )
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_messages_chat_created_at
-        ON messages(chat_id, date DESC)
         """
     )
 
@@ -725,6 +753,31 @@ def get_player_info(user_id: int) -> dict[str, Any] | None:
         return None
 
 
+def rename_player(user_id: int, fullname: str) -> bool:
+    """Изменяет отображаемое имя игрока, сохраняя остальные данные."""
+    fullname = fullname.strip()
+    if not fullname:
+        return False
+
+    try:
+        with _connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE players
+                SET fullname = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (fullname, user_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except sqlite3.Error:
+        logging.getLogger(__name__).exception(
+            "❌ Ошибка при переименовании игрока %s", user_id
+        )
+        return False
+
+
 def update_player_balance(user_id: int, amount: int) -> bool:
     """Изменяет баланс игрока на указанную сумму (может быть отрицательной)."""
     try:
@@ -866,6 +919,48 @@ def ensure_player(
             conn.commit()
     except sqlite3.Error:
         logging.exception(f"❌ Ошибка при регистрации/обновлении игрока {user_id}")
+
+
+def add_game_skip(game_date: str, hall_id: int | None = None) -> bool:
+    """Исключает игру на дату YYYY-MM-DD по Москве для зала или всех залов."""
+    init_db()
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO game_skips (game_date, poll_template_id) VALUES (?, ?)
+            ON CONFLICT DO NOTHING
+            """,
+            (game_date, hall_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def remove_game_skip(game_date: str, hall_id: int | None = None) -> bool:
+    """Удаляет исключение для зала или все исключения на дату, если зал не указан."""
+    init_db()
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM game_skips
+            WHERE game_date = ? AND (? IS NULL OR poll_template_id = ?)
+            """,
+            (game_date, hall_id, hall_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_game_skips() -> list[tuple[str, int | None]]:
+    """Возвращает исключения по дате и ID зала, сначала общие для каждой даты."""
+    init_db()
+    with _connect() as conn:
+        return conn.execute(
+            """
+            SELECT game_date, poll_template_id FROM game_skips
+            ORDER BY game_date, poll_template_id
+            """
+        ).fetchall()
 
 
 def get_poll_templates() -> list[PollTemplate]:
@@ -1249,11 +1344,13 @@ def update_player_and_transaction_atomic(
     description: str,
     poll_template_id: int | None = None,
     poll_name_snapshot: str | None = None,
+    *,
+    subscription_json: str | None = None,
 ) -> bool:
     """
     Атомарно изменяет баланс игрока и добавляет транзакцию (без изменения кассы).
 
-    Используется для восстановления баланса (/restore), где касса не меняется.
+    Используется для восстановления баланса и списаний за абонемент.
 
     Args:
         player_id: ID игрока
@@ -1261,6 +1358,7 @@ def update_player_and_transaction_atomic(
         description: Описание транзакции
         poll_template_id: ID шаблона опроса (необязательно)
         poll_name_snapshot: Историческое имя зала (необязательно)
+        subscription_json: Залы и оплаченные игры из исходного расчёта абонемента.
 
     Returns:
         True если все операции успешны, иначе False
@@ -1275,17 +1373,24 @@ def update_player_and_transaction_atomic(
             )
             if cursor.rowcount == 0:
                 conn.rollback()
-                logging.warning(f"⚠️ Игрок {player_id} не найден для восстановления баланса")
+                logging.warning(f"⚠️ Игрок {player_id} не найден для изменения баланса")
                 return False
 
             # 2. Добавить транзакцию (касса НЕ меняется)
             conn.execute(
                 """
                 INSERT INTO transactions (
-                    player_id, amount, description, poll_template_id, poll_name_snapshot
-                ) VALUES (?, ?, ?, ?, ?)
+                    player_id, amount, description, poll_template_id, poll_name_snapshot, subscription_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (player_id, amount, description, poll_template_id, poll_name_snapshot),
+                (
+                    player_id,
+                    amount,
+                    description,
+                    poll_template_id,
+                    poll_name_snapshot,
+                    subscription_json,
+                ),
             )
 
             conn.commit()
@@ -1621,25 +1726,27 @@ def close_game(
     status: str = "closed",
     closed_at: str,
     final_message_id: int | None = None,
-) -> None:
-    """Закрывает игру в БД."""
+) -> bool:
+    """Закрывает игру или дополняет данные закрытия, не перезаписывая отмену."""
     try:
         init_db()
         with _connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE games
                 SET status = ?,
                     closed_at = ?,
                     final_message_id = COALESCE(?, final_message_id),
                     updated_at = CURRENT_TIMESTAMP
-                WHERE poll_id = ?
+                WHERE poll_id = ? AND (status = 'open' OR (status = 'closed' AND ? = 'closed'))
                 """,
-                (status, closed_at, final_message_id, poll_id),
+                (status, closed_at, final_message_id, poll_id, status),
             )
             conn.commit()
+            return cursor.rowcount == 1
     except sqlite3.Error:
         logging.exception(f"❌ Ошибка при закрытии игры poll_id={poll_id}")
+        return False
 
 
 def save_monthly_vote(game_poll_id: str, player_id: int, option_ids: list[int]) -> None:
@@ -1725,6 +1832,127 @@ def get_open_games() -> list[dict[str, Any]]:
         return []
 
 
+def get_regular_games_for_date(
+    game_date: str, hall_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Ищет опросы на дату игры, в том числе открытые до сохранения game_date."""
+    init_db()
+    with _connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT g.*, t.game_day, t.game_hour_utc, t.game_minute_utc
+            FROM games g LEFT JOIN poll_templates t ON t.id = g.poll_template_id
+            WHERE g.kind = 'regular' AND g.status IN ('open', 'closed')
+              AND (? IS NULL OR g.poll_template_id = ?)
+              AND (g.game_date = ? OR (g.game_date IS NULL AND t.id IS NOT NULL
+                   AND date(g.opened_at, '+3 hours') BETWEEN date(?, '-7 days') AND ?))
+            """,
+            (hall_id, hall_id, game_date, game_date, game_date),
+        ).fetchall()
+
+    games = []
+    for row in rows:
+        game = dict(row)
+        if not game["game_date"]:
+            opened_at = datetime.fromisoformat(game["opened_at"])
+            game["game_date"] = next_game_moscow(game, opened_at).date().isoformat()
+        if game["game_date"] == game_date:
+            games.append(game)
+    return games
+
+
+def get_cancellation_charges(
+    poll_id: str, hall_id: int | None, month: str
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """Фактические списания и уже сделанные возвраты по этому залу."""
+    with _connect() as conn:
+        conn.row_factory = sqlite3.Row
+        participants = conn.execute(
+            """SELECT player_id, charged_amount, charge_source, is_subscriber
+               FROM game_participants WHERE game_poll_id = ? ORDER BY player_id""",
+            (poll_id,),
+        ).fetchall()
+        subscriptions = conn.execute(
+            """
+            SELECT t.id, t.player_id, -t.amount AS paid, t.description, t.subscription_json,
+                   COUNT(r.id) AS previous_games, COALESCE(SUM(r.amount), 0) AS returned
+            FROM transactions t LEFT JOIN transactions r
+              ON r.refund_subscription_id = t.id AND r.poll_template_id IS ?
+            WHERE t.amount < 0 AND t.description LIKE ?
+            GROUP BY t.id ORDER BY t.id
+            """,
+            (hall_id, f"Абонемент: % ({month})"),
+        ).fetchall()
+    return participants, subscriptions
+
+
+def refund_closed_games_atomic(
+    game_date: str,
+    hall_id: int | None,
+    poll_ids: tuple[str, ...],
+    refunds: tuple[GameRefund, ...],
+) -> None:
+    """Отмена и зачисления неразделимы. Не трогаем кассу и проведённую аренду."""
+    with _connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        games = {}
+        for poll_id in poll_ids:
+            row = conn.execute(
+                """
+                UPDATE games SET status = 'cancelled', game_date = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE poll_id = ? AND kind = 'regular' AND status = 'closed'
+                  AND (game_date IS NULL OR game_date = ?)
+                  AND (? IS NULL OR poll_template_id = ?)
+                RETURNING poll_template_id, poll_name_snapshot
+                """,
+                (game_date, poll_id, game_date, hall_id, hall_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Игра уже отменена или изменилась")
+            games[poll_id] = row
+
+        for refund in refunds:
+            template_id, name = games[refund.poll_id]
+            kind = "абонемент" if refund.subscription_id is not None else "разовая игра"
+            if refund.amount <= 0:
+                raise ValueError("Некорректная сумма возврата")
+            if refund.subscription_id is not None:
+                # Другая отмена могла изменить округление с момента предварительного расчёта.
+                returned = conn.execute(
+                    """SELECT COALESCE(SUM(amount), 0) FROM transactions
+                       WHERE refund_subscription_id = ? AND poll_template_id IS ?""",
+                    (refund.subscription_id, template_id),
+                ).fetchone()[0]
+                if returned != refund.previously_returned:
+                    raise ValueError("Сумма предыдущих возвратов изменилась")
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    player_id, amount, description, poll_template_id, poll_name_snapshot,
+                    refund_poll_id, refund_subscription_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    refund.player_id,
+                    refund.amount,
+                    f"Возврат: {name} ({game_date}), {kind}",
+                    template_id,
+                    name,
+                    refund.poll_id,
+                    refund.subscription_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE players SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (refund.amount, refund.player_id),
+            )
+        conn.execute(
+            "INSERT INTO game_skips (game_date, poll_template_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (game_date, hall_id),
+        )
+
+
 def get_open_game_by_template_id(poll_template_id: int) -> dict[str, Any] | None:
     """Возвращает открытую regular-игру по шаблону."""
     try:
@@ -1769,6 +1997,32 @@ def get_open_monthly_game() -> dict[str, Any] | None:
         return dict(row) if row else None
     except sqlite3.Error:
         logging.exception("❌ Ошибка при получении открытого месячного опроса")
+        return None
+
+
+def get_monthly_game_by_target_month(target_month: str) -> dict[str, Any] | None:
+    """Возвращает последний месячный опрос для указанного месяца абонемента."""
+    try:
+        init_db()
+        with _connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """
+                SELECT *
+                FROM games
+                WHERE kind = 'monthly_subscription'
+                  AND target_month_snapshot = ?
+                ORDER BY opened_at DESC
+                LIMIT 1
+                """,
+                (target_month,),
+            ).fetchone()
+        return dict(row) if row else None
+    except sqlite3.Error:
+        logging.exception(
+            "❌ Ошибка при получении месячного опроса для target_month=%s",
+            target_month,
+        )
         return None
 
 
@@ -2044,9 +2298,9 @@ def get_stats_summary(month: str | None = None) -> dict[str, Any]:
                 hall_params = [start, end]
 
             payments_row = conn.execute(
-                f"SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions {transactions_filter} AND amount > 0"
+                f"SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions {transactions_filter} AND amount > 0 AND refund_poll_id IS NULL"
                 if transactions_filter
-                else "SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions WHERE amount > 0",
+                else "SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions WHERE amount > 0 AND refund_poll_id IS NULL",
                 tx_params,
             ).fetchone()
             hall_row = conn.execute(
@@ -2250,48 +2504,3 @@ def get_player_stats(player_id: int, month: str | None = None) -> dict[str, Any]
             "single_game_sum": 0,
             "balance": int(balance["balance"]) if balance else 0,
         }
-
-
-# --- Messages
-
-def get_messages(chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
-    try:
-        init_db()
-        with _connect() as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT
-                    m.message_id,
-                    m.chat_id,
-                    m.user_id,
-                    m.text,
-                    m.date,
-                    COALESCE(p.name, 'unknown') AS username
-                FROM messages m
-                LEFT JOIN players p ON m.user_id = p.id
-                WHERE m.chat_id = ?
-                ORDER BY m.date DESC
-                LIMIT ?
-                """,
-                (chat_id, limit),
-            ).fetchall()
-            return [dict(row) for row in rows]
-    except sqlite3.Error:
-        logging.exception(f"❌ Ошибка при получении сообщений чата {chat_id}")
-        return []
-
-def insert_message(message_id: int, chat_id: int, user_id: int, text: str, date: int) -> None:
-    try:
-        init_db()
-        with _connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO messages (message_id, chat_id, user_id, text, date)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (message_id, chat_id, user_id, text, date),
-            )
-            conn.commit()
-    except sqlite3.Error:
-        logging.exception(f"❌ Ошибка при вставке сообщения в чат {text[:50]}")

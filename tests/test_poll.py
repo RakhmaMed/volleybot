@@ -14,6 +14,7 @@ from src.config import MAX_PLAYERS, MIN_PLAYERS, RESERVE_PLAYERS
 from src.db import (
     POLL_STATE_KEY,
     _connect,
+    add_game_skip,
     close_game,
     create_game,
     ensure_player,
@@ -33,7 +34,8 @@ from src.poll import (
     sort_voters_by_update_id,
 )
 from src.services import PollService
-from src.types import PollCreationSpec, SubscriptionResult
+from src.services.poll_service import calculate_subscription
+from src.types import PollCreationSpec
 
 
 def _build_roster(
@@ -390,6 +392,22 @@ class TestPollService:
         assert spec.cost_per_game_snapshot == 1800
         assert spec.poll_template_id == 1
 
+    def test_monthly_poll_omits_hall_without_remaining_games(self, temp_db):
+
+        hall = save_poll_template(
+            {
+                "name": "Пятница",
+                "message": "Игра?",
+                "cost": 150,
+                "game_day": "fri",
+            }
+        )
+        for day in (1, 8, 15, 22, 29):
+            add_game_skip(f"2027-01-{day:02}", hall)
+        service = PollService()
+        assert service.build_monthly_subscription_poll_spec("2027-01") is None
+        assert service.build_monthly_subscription_poll_spec("2027-02") is not None
+
     def test_build_monthly_subscription_poll_spec_filters_paid_enabled_polls(self):
         """Spec месячного опроса должен включать только enabled платные залы."""
         service = PollService()
@@ -430,12 +448,42 @@ class TestPollService:
         assert spec is not None
         assert spec.kind == "monthly_subscription"
         assert spec.question == (
-            "Абонемент на следующий месяц.\n"
+            "Абонемент на 2026-05.\n"
             "Выберите игры для подписки. Можно выбрать несколько вариантов."
         )
         assert spec.options == ("Понедельник — 18:30 МСК", "Смотреть результат")
         assert spec.option_poll_names == ("Понедельник", None)
         assert spec.target_month_snapshot == "2026-05"
+
+    def test_build_monthly_subscription_poll_spec_uses_explicit_target_month(self):
+        """Явный месяц не должен пересчитываться относительно текущей даты."""
+        service = PollService()
+
+        with patch(
+            "src.services.poll_service.get_poll_templates",
+            return_value=[
+                {
+                    "name": "Пятница",
+                    "game_hour_utc": 16,
+                    "game_minute_utc": 0,
+                    "cost": 100,
+                    "enabled": 1,
+                }
+            ],
+        ), patch("src.services.poll_service.get_next_month_str") as get_next_month:
+            spec = service.build_monthly_subscription_poll_spec("2026-09")
+
+        assert spec is not None
+        assert spec.target_month_snapshot == "2026-09"
+        assert spec.question.startswith("Абонемент на 2026-09.\n")
+        get_next_month.assert_not_called()
+
+    def test_build_monthly_subscription_poll_spec_rejects_invalid_target_month(self):
+        """Явный месяц должен строго соответствовать календарному YYYY-MM."""
+        service = PollService()
+
+        with pytest.raises(ValueError, match="YYYY-MM"):
+            service.build_monthly_subscription_poll_spec("2026-13")
 
     def test_build_monthly_subscription_poll_spec_returns_none_without_paid_polls(self):
         """Если нет enabled платных залов, monthly spec не строится."""
@@ -471,8 +519,8 @@ async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
         info_msg_id=124,
         yes_voters=[],
         subs=[],
-        option_poll_names=["Пятница", None],
-        monthly_votes={101: [0]},
+        option_poll_names=["Пятница", "Среда", None],
+        monthly_votes={101: [0], 102: [1]},
         target_month="2026-02",
     )
 
@@ -484,14 +532,17 @@ async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
         patch(
             "src.services.poll_service.get_poll_templates",
             return_value=[
-                {"id": 1, "name": "Пятница", "cost": 150, "cost_per_game": 1500}
+                {"id": 1, "name": "Пятница", "cost": 150, "cost_per_game": 1500},
+                {"id": 2, "name": "Понедельник", "cost": 150, "enabled": 0},
+                {"id": 3, "name": "Среда", "cost": 150, "enabled": 0},
+                {"id": 4, "name": "Вторник", "cost": 150, "enabled": 1},
             ],
         ),
-        patch("src.services.poll_service.save_poll_template"),
+        patch("src.services.poll_service.save_poll_template") as save_template,
         patch("src.services.poll_service.get_fund_balance", return_value=0),
         patch(
             "src.services.poll_service.calculate_subscription",
-            return_value=SubscriptionResult(paid_polls=[], subscriber_charges=[]),
+            wraps=calculate_subscription,
         ) as mock_calculate,
         patch.object(service, "_apply_subscription_charges", return_value=[]),
         patch("src.services.poll_service.close_game"),
@@ -503,6 +554,10 @@ async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
     args = mock_calculate.call_args.args
     # 3-й позиционный аргумент calculate_subscription — это target_month.
     assert args[2] == "2026-02"
+    assert [p["name"] for p in args[0]] == ["Пятница"]
+    save_template.assert_called_once_with(args[0][0])
+    assert args[0][0]["subs"] == [101]
+    assert "Комбо" not in mock_bot.send_message.call_args.kwargs["text"]
 
 
 @pytest.mark.asyncio
@@ -1819,18 +1874,16 @@ def test_format_subscription_report_sorts_by_name():
 def test_format_hall_summary_adds_three_hall_combo_price():
     """Сводка абонемента должна показывать тариф для 3 залов."""
     service = PollService()
-    result = SubscriptionResult(
-        paid_polls=[],
-        subscriber_charges=[],
-        price_per_hall=260,
-        combo_price=440,
-        tier_prices={1: 260, 2: 440, 3: 660},
+    result = calculate_subscription(
+        [{"id": i, "name": str(i), "cost_per_game": 1500} for i in range(3)],
+        {str(i): {101} for i in range(3)},
+        target_month="2026-02",
     )
 
     summary = service._format_hall_summary(result)
 
-    assert "Комбо (2 зала): <b>440 ₽</b>" in summary
-    assert "Комбо (3 зала): <b>660 ₽</b>" in summary
+    assert f"Комбо (2 зала): <b>{result.tier_prices[2]} ₽</b>" in summary
+    assert f"Комбо (3 зала): <b>{result.tier_prices[3]} ₽</b>" in summary
 
 
 def test_format_subscription_report_adds_payment_details():
