@@ -1,20 +1,24 @@
 """Эталоны поведения рабочего API на копиях исходных баз v9 и v10."""
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from src import db, poll
+from src.db_schema import prepare_database
 from src.services import PollService
 from src.services.game_cancellation import plan_cancellation
 from src.types import GameRefund
 
 
-@pytest.fixture(autouse=True)
-def open_copy(baseline_version: int) -> None:
-    # Это текущее поведение src/db.py, не часть подготовки исходных данных:
-    # при открытии копии v9 бот сам добавляет недостающие таблицы и колонки.
-    db.init_db()
+@pytest.fixture
+def temp_db(tmp_path: Path, baseline_db: Path) -> Path:
+    # Во всех сценариях бот видит только результат явной подготовки.
+    # Источник никогда не передаём обработчикам, даже на время запуска.
+    path = tmp_path / "ready.db"
+    prepare_database(baseline_db, path)
+    return path
 
 
 def balances() -> dict[int, int]:
@@ -32,6 +36,7 @@ def history() -> list[tuple[int, int, str, int | None]]:
 
 def test_reopen_preserves_money_and_game_history(baseline_version: int) -> None:
     """Второй запуск не пересоздаёт данные и не считает возврат пополнением."""
+    db.init_db()
     db.init_db()
     # Только в v10 Карине уже вернули 106 ₽ за 10 января.
     karina = 106 if baseline_version == 10 else 0

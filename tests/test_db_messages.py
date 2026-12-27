@@ -21,7 +21,7 @@ LEGACY_MESSAGE = (1, -1001, 42, "Старая тестовая запись", 17
 
 @pytest.fixture
 def legacy_db(test_db: db2.DB) -> sqlite3.Connection:
-    """Воспроизводим старую схему версии 9 только на синтетических данных."""
+    """Имитируем дополнительную таблицу с синтетической записью в готовой БД."""
     assert db2.insert_player(test_db, 42) == Success(None)
     payment = db2.update_player_and_fund_balance_atomic(test_db, 42, 150, "Оплата")
     assert payment == Success(None)
@@ -79,8 +79,7 @@ def test_db2_reopens_legacy_database(
 
 
 def test_game_database_preserves_legacy_history(legacy_db: sqlite3.Connection) -> None:
-    # Рабочий API обновляет игровые таблицы с версии 9 до 10, а чужие данные
-    # должны пережить и обновление, и следующий обычный запуск.
+    # Запуск не должен менять посторонние данные, даже если БД открывают повторно.
     db.init_db()
     db.init_db()
     player = db.get_player_balance(42)

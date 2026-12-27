@@ -1,4 +1,5 @@
 import sqlite3
+from pathlib import Path
 
 import pytest
 from returns.iterables import Fold
@@ -24,6 +25,7 @@ from src.db2 import (
     save_monthly_vote,
     save_poll_template,
 )
+from src.db_schema import SCHEMA_VERSION, prepare_database
 from src.types import GameParticipant, PollTemplateInput
 from src.utils import to_int
 
@@ -140,17 +142,24 @@ class TestDBPolls:
         assert row["status"] == "closed"
         assert row["final_message_id"] == 12
 
-    def test_init_db_migrates_guest_columns_from_previous_schema(self) -> None:
-        """Обновление до схемы 10 сохраняет поддержку баз без гостевых полей."""
-        # Проверяем именно init_db рабочего бота. У конструктора DB2 своя схема.
-        db.init_db()
+    def test_prepare_adds_guest_columns_from_previous_schema(
+        self, temp_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Старый игрок без гостевого флага остаётся обычным при явном переносе."""
+        db.ensure_player(42)
         with db._connect() as conn:
             conn.execute("ALTER TABLE game_participants DROP COLUMN guest_free_reason")
             conn.execute("ALTER TABLE game_participants DROP COLUMN is_guest")
             conn.execute("ALTER TABLE players DROP COLUMN is_guest")
             conn.execute("PRAGMA user_version = 8")
+            conn.execute("PRAGMA application_id = 0")
             conn.commit()
 
+        with pytest.raises(sqlite3.DatabaseError, match="user_version=8"):
+            db.init_db()
+        prepared = temp_db.with_name("prepared.db")
+        prepare_database(temp_db, prepared)
+        monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(prepared))
         db.init_db()
 
         with db._connect() as conn:
@@ -160,7 +169,8 @@ class TestDBPolls:
             }
             assert "is_guest" in player_columns
             assert {"is_guest", "guest_free_reason"} <= participant_columns
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+            assert conn.execute("SELECT is_guest FROM players WHERE id = 42").fetchone() == (0,)
 
     def test_save_game_participants_persists_guest_fields(self, test_db: DB) -> None:
         save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()

@@ -11,45 +11,55 @@ import pytest
 from aiogram import Bot
 from aiogram.types import User
 
-from src.db2 import DB, _create_fund_balance
+from src.db2 import DB
+from src.db_schema import create_database
 from src.services import AdminService
 
 
+@pytest.fixture
+def temp_db(tmp_path: Path) -> Path:
+    path = tmp_path / "volleybot.db"
+    create_database(path)
+    return path
+
+
 @pytest.fixture(autouse=True)
-def temp_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def use_temp_db(monkeypatch: pytest.MonkeyPatch, temp_db: Path) -> None:
     """Оба API должны открывать один и тот же временный файл, а не рабочую БД."""
-    db_path = tmp_path / "volleybot.db"
-    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(db_path))
-    return db_path
+    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(temp_db))
 
 
 @pytest.fixture(params=(9, 10), ids=("v9", "v10"))
-def baseline_version(request: pytest.FixtureRequest, temp_db: Path) -> int:
-    """Кладёт в temp_db копию исходной БД и возвращает версию до открытия ботом."""
-    version: int = request.param
+def baseline_version(request: pytest.FixtureRequest) -> int:
+    return request.param
+
+
+@pytest.fixture
+def baseline_db(tmp_path: Path, baseline_version: int) -> Path:
+    """Старая БД собирается по зафиксированным SQL без вызовов приложения."""
+    path = tmp_path / f"source-v{baseline_version}.db"
     fixtures = Path(__file__).parent / "fixtures"
-    scripts = ["schema_common.sql", f"schema_v{version}.sql", "sample_data.sql"]
-    if version == 10:
+    scripts = [
+        "schema_common.sql",
+        f"schema_v{baseline_version}.sql",
+        "sample_data.sql",
+    ]
+    if baseline_version == 10:
         scripts.append("sample_data_v10.sql")
 
-    # Оба API могут изменить схему при открытии. Собираем эталон без них,
-    # а каждому тесту отдаём отдельную копию, даже если он меняет деньги.
-    with closing(sqlite3.connect(":memory:")) as source:
+    with closing(sqlite3.connect(path)) as source:
         source.execute("PRAGMA foreign_keys = ON")
         for script in scripts:
             source.executescript((fixtures / script).read_text(encoding="utf-8"))
-        assert source.execute("PRAGMA user_version").fetchone() == (version,)
+        assert source.execute("PRAGMA user_version").fetchone() == (baseline_version,)
         assert source.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert source.execute("PRAGMA foreign_key_check").fetchall() == []
-        with closing(sqlite3.connect(temp_db)) as copy:
-            source.backup(copy)
-    return version
+    return path
 
 
 @pytest.fixture
 def test_db(temp_db: Path) -> Iterator[DB]:
     database = DB(str(temp_db), logging.getLogger(__name__))
-    _create_fund_balance(database, 0)
     try:
         yield database
     finally:

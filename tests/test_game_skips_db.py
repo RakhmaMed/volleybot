@@ -1,4 +1,9 @@
+from pathlib import Path
+
+import pytest
+
 from src import db
+from src.db_schema import prepare_database
 
 
 def test_game_skips_persist_without_duplicates_and_sort_by_date_and_hall():
@@ -59,16 +64,16 @@ def test_deleting_hall_removes_only_its_skips():
     assert db.get_game_skips() == [("2027-01-01", second), ("2027-01-02", None)]
 
 
-def test_init_db_adds_game_skips_to_existing_schema_without_losing_halls():
-    hall_id = db.save_poll_template({"name": "Зал", "message": "Играем?"})
-    with db._connect() as conn:
-        conn.execute("DROP TABLE game_skips")
-        conn.execute("PRAGMA user_version = 9")
-        conn.commit()
-
-    db.init_db()
+@pytest.mark.parametrize("baseline_version", [9])
+def test_prepare_adds_game_skips_without_losing_halls(
+    baseline_db: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Берём настоящую структуру v9: в ней ещё нет ни исключений, ни их индекса.
+    prepared = baseline_db.with_name("prepared.db")
+    prepare_database(baseline_db, prepared)
+    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(prepared))
     assert db.get_game_skips() == []
-    assert db.get_poll_templates()[0]["id"] == hall_id
-    assert db.add_game_skip("2027-01-01", hall_id) is True
+    assert [hall["id"] for hall in db.get_poll_templates()] == [1, 2, 3]
+    assert db.add_game_skip("2027-01-01", 1) is True
     assert db.add_game_skip("2027-01-01") is True
     assert db.add_game_skip("2027-01-01") is False

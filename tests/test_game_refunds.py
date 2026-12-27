@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import CallbackQuery, Chat, Message, Update
 
 from src import db
+from src.db_schema import SCHEMA_VERSION, prepare_database
 from src.handlers import register_handlers
 from src.services import PollService
 from src.services.game_cancellation import plan_cancellation
@@ -262,17 +264,24 @@ def test_ambiguous_and_other_month_charges_do_not_generate_refunds():
     assert plan.refunds == ()
 
 
-def test_upgrade_existing_transactions_preserves_old_charges():
+def test_upgrade_existing_transactions_preserves_old_charges(
+    temp_db: Path, monkeypatch: pytest.MonkeyPatch
+):
     db.init_db()
     db.ensure_player(1)
     db.add_transaction(1, -500, "Абонемент: Академия (2025-01)")
     with db._connect() as conn:
         conn.execute("PRAGMA user_version = 9")
+        conn.execute("PRAGMA application_id = 0")
+        conn.execute("DROP TABLE game_skips")
         conn.execute("DROP INDEX idx_transactions_refund")
         for column in ("subscription_json", "refund_poll_id", "refund_subscription_id"):
             conn.execute(f"ALTER TABLE transactions DROP COLUMN {column}")
-    db.init_db()
+    # Старая проводка не содержит JSON: после переноса остаётся расчёт по описанию.
+    prepared = temp_db.with_name("prepared.db")
+    prepare_database(temp_db, prepared)
+    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(prepared))
     with db._connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     _closed(_hall())
     assert plan_cancellation(DAY, None).refunds[0].amount == 100

@@ -245,7 +245,7 @@ async def on_shutdown(
 
 async def run_polling() -> None:
     """Запуск в режиме polling."""
-    # Инициализация БД
+    # Проверяем файл до загрузки состояния и любых запросов к Telegram.
     init_db()
 
     # Инициализация сервисов
@@ -296,7 +296,7 @@ def run_webhook() -> None:
         f"Webhook настройки: Host={WEBHOOK_HOST}, Port={WEBHOOK_PORT}, Path={WEBHOOK_PATH}"
     )
 
-    # Инициализация БД
+    # Проверяем файл до загрузки состояния и любых запросов к Telegram.
     init_db()
 
     # Инициализация сервисов

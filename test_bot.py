@@ -35,13 +35,10 @@ def _seed_test_data() -> None:
     from src.db import (
         ensure_player,
         get_poll_templates,
-        init_db,
         save_poll_template,
         update_fund_balance,
         update_player_balance,
     )
-
-    init_db()
 
     # ── Игроки ───────────────────────────────────────────────────────────
     test_players = [
@@ -134,12 +131,9 @@ async def main():
         logger.info("Создайте .env файл с необходимыми настройками (см. .env.example)")
         return
 
-    # Создаём временную БД
-    temp_db = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".db", delete=False, prefix="test_volleybot_"
-    )
-    temp_db_path = temp_db.name
-    temp_db.close()
+    # Отдельный каталог изолирует и файл, и создаваемые рядом бэкапы.
+    temp_dir = tempfile.TemporaryDirectory(prefix="test_volleybot_")
+    temp_db_path = os.path.join(temp_dir.name, "volleybot.db")
 
     logger.info("🧪 Тестовый режим")
     logger.info(f"📁 Временная БД: {temp_db_path}")
@@ -153,6 +147,7 @@ async def main():
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
         from src.config import CHAT_ID, TOKEN
+        from src.db_schema import create_database
         from src.handlers import register_handlers, setup_bot_commands
         from src.scheduler import setup_scheduler
         from src.services import AdminService, BotStateService, PollService
@@ -162,6 +157,7 @@ async def main():
 
         # Заполняем тестовую БД
         logger.info("🗄️  Инициализация временной БД...")
+        create_database(temp_db_path)
         _seed_test_data()
 
         # Инициализация сервисов
@@ -245,10 +241,8 @@ async def main():
     except Exception as e:
         logger.exception(f"❌ Ошибка при запуске бота: {e}")
     finally:
-        # Удаляем временную БД
-        if os.path.exists(temp_db_path):
-            os.remove(temp_db_path)
-            logger.info(f"🗑️  Временная БД удалена: {temp_db_path}")
+        temp_dir.cleanup()
+        logger.info(f"🗑️  Временная БД удалена: {temp_db_path}")
 
         # Восстанавливаем оригинальный путь к БД
         if original_db_path:
