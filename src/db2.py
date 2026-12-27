@@ -15,8 +15,14 @@ from returns.pipeline import flow
 from returns.pointfree import bind, map_
 from returns.result import Failure, Result, Success, safe
 
-from .db_schema import FUND_BALANCE_KEY, open_existing
+from .db_fund import (
+    FUND_BALANCE_KEY,
+    FundBalanceError,
+    change_fund_balance,
+    read_fund_balance,
+)
 from .db_schema import SCHEMA_VERSION as SCHEMA_VERSION
+from .db_schema import open_existing
 from .types import (
     AlreadyExists,
     ConstraintKind,
@@ -61,7 +67,7 @@ class DB:
         self.logger: logging.Logger = logger or LOGGER
         self.logger.debug("Открытие БД: %s", path)
 
-        self.conn = open_existing(path)
+        self.conn = open_existing(path, startup=True)
         self.conn.autocommit = True
         self.conn.row_factory = sqlite3.Row
 
@@ -75,6 +81,8 @@ def map_sqlite_error(
     operation: str,
 ) -> DBError:
     """Преобразует ошибку SQLite в соответствующий объект DBError."""
+    if isinstance(error, FundBalanceError):
+        return InvariantViolation(str(error))
     code = getattr(error, "sqlite_errorcode", None)
     name = getattr(error, "sqlite_errorname", None)
     detail = str(error)
@@ -246,6 +254,11 @@ def deserialize_json(value: str) -> JsonValue:
 
 @transactional
 def save_state(db: DB, key: str, value: object) -> DBResult[None]:
+    if key == FUND_BALANCE_KEY:
+        return Failure(
+            InvariantViolation("Нельзя перезаписать fund_balance через save_state")
+        )
+
     def persist(payload: str) -> DBResult[None]:
         db.logger.debug(
             f"Сохранение состояния: ключ='{key}', "
@@ -279,6 +292,8 @@ def load_state(
     default: object = None,
 ) -> DBResult[object]:
     """Загружает состояние по ключу, возвращает default при отсутствии."""
+    if key == FUND_BALANCE_KEY:
+        return Success(read_fund_balance(db.conn))
     row = db.conn.execute(
         "SELECT value FROM kv_store WHERE key = ?",
         (key,),
@@ -708,35 +723,14 @@ def add_transaction(
 
 # ── Fund (касса) ────────────────────────────────────────────────────────────
 
-def _get_fund_balance(db: DB) -> DBResult[int]:
-    """Возвращает текущий баланс кассы."""
-    row = db.conn.execute(
-        "SELECT value FROM kv_store WHERE key = ?", (FUND_BALANCE_KEY,)
-    ).fetchone()
-
-    if row:
-        return Success(int(row[0]))
-    return Failure(InvariantViolation("Отсутствует баланс кассы"))
-
-
 @transactional
 def get_fund_balance(db: DB) -> DBResult[int]:
     """Возвращает текущий баланс кассы."""
-    return _get_fund_balance(db)
+    return Success(read_fund_balance(db.conn))
 
 
 def _update_fund_balance(db: DB, amount: int) -> DBResult[None]:
-    cursor = db.conn.execute(
-        """
-        UPDATE kv_store
-        SET value = CAST(value AS INTEGER) + ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE key = ?
-        """,
-        (amount, FUND_BALANCE_KEY),
-    )
-    if cursor.rowcount != 1:
-        return Failure(InvariantViolation("Обязательная запись fund_balance отсутствует"))
+    change_fund_balance(db.conn, amount)
     return Success(None)
 
 @transactional
@@ -958,16 +952,7 @@ def record_hall_payment_atomic(
         return Failure(AlreadyExists("poll_subscription", (poll_template_id, player_id)))
 
     # 2. Уменьшить баланс кассы
-    db.conn.execute(
-        """
-        INSERT INTO kv_store(key, value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET
-            value = CAST(kv_store.value AS INTEGER) + CAST(excluded.value AS INTEGER),
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (FUND_BALANCE_KEY, -amount),
-    )
+    change_fund_balance(db.conn, -amount)
 
     # 3. Добавить транзакцию
     db.conn.execute(
@@ -1555,7 +1540,7 @@ def get_stats_summary(db: DB, month: str = "") \
     single_game_sum = int(summary_row["single_game_sum"] or 0) if summary_row else 0
     topups_sum = int(payments_row["topups_sum"] or 0) if payments_row else 0
     hall_payments_sum = int(hall_row["hall_payments_sum"] or 0) if hall_row else 0
-    fund_balance = _get_fund_balance(db).unwrap()
+    fund_balance = read_fund_balance(db.conn)
     monthly_polls = int(monthly_row["monthly_polls"] or 0) if monthly_row else 0
     return Success({
         "games_count": games_count,

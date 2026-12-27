@@ -1,15 +1,19 @@
 """Жизненный цикл файла SQLite. Бот открывает только готовые базы."""
 
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .db_fund import FUND_BALANCE_KEY, read_fund_balance
+
 SCHEMA_VERSION = 11
 APPLICATION_ID = 0x56424F54  # VBOT: одной версии недостаточно для опознания файла.
-FUND_BALANCE_KEY = "fund_balance"
+_SCHEMA_FILE = Path(__file__).with_suffix(".sql")
 
 # Разрешённые данные в порядке зависимостей. Не копируем чужие таблицы,
 # триггеры или переписку. У старых файлов порядок колонок после ALTER разный.
@@ -52,7 +56,9 @@ def _file_uri(path: str | Path, *, readonly: bool) -> str:
     return file.absolute().as_uri() + ("?mode=ro" if readonly else "?mode=rw")
 
 
-def open_existing(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
+def open_existing(
+    path: str | Path, *, readonly: bool = False, startup: bool = False
+) -> sqlite3.Connection:
     """Открывает готовый файл без DDL. Закрывает соединение вызывающий код."""
     conn = sqlite3.connect(_file_uri(path, readonly=readonly), uri=True)
     try:
@@ -65,6 +71,11 @@ def open_existing(path: str | Path, *, readonly: bool = False) -> sqlite3.Connec
                 "Для старой БД подготовьте копию через python -m src.db_admin prepare."
             )
         conn.execute("PRAGMA foreign_keys = ON")
+        if startup:
+            # На старте проверяем метаданные и одну запись по ключу, а не всю
+            # историю. Повторять даже это в каждом обработчике не нужно.
+            _check_tables(conn, "main", SCHEMA_VERSION)
+            read_fund_balance(conn)
         return conn
     except BaseException:
         conn.close()
@@ -124,10 +135,124 @@ def _check_tables(
     return _column_plan(version, columns)
 
 
+def _ddl_tokens(sql: str) -> tuple[str, ...]:
+    # PRAGMA не показывают CHECK и условия частичных индексов. Сравниваем
+    # их DDL без различий в отступах, но с точным содержимым строковых литералов.
+    tokens = re.findall(r"'(?:[^']|'')*'|\w+|\S", sql)
+    return tuple(t if t.startswith("'") else t.lower() for t in tokens)
+
+
+def _schema_snapshot(conn: sqlite3.Connection) -> dict[str, object]:
+    """Снимок структуры без данных, номеров страниц и порядка создания индексов."""
+    objects: dict[str, object] = {}
+    tables = conn.execute("""
+        SELECT name, sql FROM sqlite_schema
+        WHERE type = 'table' AND name NOT GLOB 'sqlite_*'
+    """)
+    for table, ddl in tables:
+        objects[f"таблица {table}"] = _ddl_tokens(ddl)
+        for column in conn.execute("SELECT * FROM pragma_table_xinfo(?)", (table,)):
+            objects[f"колонка {table}.{column[1]}"] = column
+        keys = conn.execute("SELECT * FROM pragma_foreign_key_list(?)", (table,))
+        objects[f"внешние ключи {table}"] = keys.fetchall()
+
+        # index_list включает и неявные UNIQUE/PRIMARY KEY. index_xinfo даёт
+        # порядок полей, ASC/DESC и правила сравнения, в отличие от index_info.
+        indexes = conn.execute("SELECT * FROM pragma_index_list(?)", (table,))
+        for _, name, unique, origin, partial in indexes:
+            fields = conn.execute("SELECT * FROM pragma_index_xinfo(?)", (name,))
+            definition = None
+            if partial:
+                sql = conn.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?",
+                    (name,),
+                ).fetchone()[0]
+                definition = _ddl_tokens(sql)
+            objects[f"индекс {name}"] = (
+                table,
+                unique,
+                origin,
+                fields.fetchall(),
+                definition,
+            )
+    return objects
+
+
+@cache
+def _expected_schema() -> dict[str, object]:
+    # Источник истины тот же, что у create. DDL исполняется только в памяти,
+    # в кэш попадают метаданные эталона, а не открытое соединение или данные.
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(_SCHEMA_FILE.read_text(encoding="utf-8"))
+        return _schema_snapshot(conn)
+
+
+def _schema_errors(expected: dict[str, object], actual: dict[str, object]) -> list[str]:
+    errors = [f"отсутствует {key}" for key in sorted(expected.keys() - actual.keys())]
+    errors.extend(
+        f"лишний объект: {key}" for key in sorted(actual.keys() - expected.keys())
+    )
+    errors.extend(
+        f"изменено определение: {key}"
+        for key in sorted(expected.keys() & actual.keys())
+        if expected[key] != actual[key]
+    )
+    return errors
+
+
+def _data_errors(conn: sqlite3.Connection) -> list[str]:
+    errors = []
+    try:
+        read_fund_balance(conn)
+    except sqlite3.Error as error:
+        errors.append(str(error))
+
+    # Обычный UNIQUE допускает несколько NULL. Проверяем и сами строки:
+    # при потере частичного индекса важно отличать риск дубля от уже случившегося.
+    checks = (
+        ("integrity_check", "PRAGMA integrity_check", [("ok",)]),
+        ("foreign_key_check", "PRAGMA foreign_key_check", []),
+        (
+            "дубль game_skips на все залы (rowid)",
+            """SELECT MIN(rowid), MAX(rowid) FROM game_skips NOT INDEXED
+               WHERE poll_template_id IS NULL
+               GROUP BY game_date HAVING COUNT(*) > 1""",
+            [],
+        ),
+        (
+            "дубль возврата за игру одному игроку (id проводок)",
+            """SELECT MIN(id), MAX(id) FROM transactions NOT INDEXED
+               WHERE refund_poll_id IS NOT NULL
+               GROUP BY refund_poll_id, player_id HAVING COUNT(*) > 1""",
+            [],
+        ),
+    )
+    for name, sql, expected in checks:
+        try:
+            rows = conn.execute(sql).fetchall()
+        except sqlite3.Error as error:
+            errors.append(f"{name}: {error}")
+        else:
+            if rows != expected:
+                details = "; ".join(", ".join(map(str, row)) for row in rows)
+                errors.append(f"{name}: {details or 'нет результата'}")
+    return errors
+
+
 def validate_database(path: str | Path) -> None:
-    """Проверяет версию и структуру без исправлений даже при обнаружении ошибки."""
-    with closing(open_existing(path, readonly=True)) as conn:
-        _check_tables(conn, "main", SCHEMA_VERSION)
+    """Полная проверка одного снимка перед переключением, без исправлений."""
+    with (
+        closing(open_existing(path, readonly=True)) as source,
+        closing(sqlite3.connect(":memory:")) as conn,
+    ):
+        # В SQLite 3.55 integrity_check на mode=ro пропускает нарушения CHECK.
+        # Постраничная копия сохраняет индексы и учитывает WAL. На диске файл
+        # по-прежнему открыт только для чтения, а все проверки видят один снимок.
+        source.backup(conn)
+        errors = _schema_errors(_expected_schema(), _schema_snapshot(conn))
+        errors.extend(_data_errors(conn))
+        if errors:
+            raise sqlite3.DatabaseError(f"{path}: " + "; ".join(errors))
 
 
 @contextmanager
@@ -147,7 +272,7 @@ def _new_database(path: str | Path) -> Iterator[sqlite3.Connection]:
         stage.touch(mode=0o600)
         with closing(sqlite3.connect(stage.as_uri(), uri=True)) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
-            ddl = Path(__file__).with_suffix(".sql").read_text(encoding="utf-8")
+            ddl = _SCHEMA_FILE.read_text(encoding="utf-8")
             conn.executescript("BEGIN;\n" + ddl)
             yield conn
             conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
@@ -180,10 +305,6 @@ def prepare_database(source: str | Path, destination: str | Path) -> None:
             conn.execute(
                 f"INSERT INTO main.{table} ({fields}) SELECT {fields} FROM legacy.{table}"
             )
-        if not conn.execute(
-            "SELECT 1 FROM kv_store WHERE key = ?", (FUND_BALANCE_KEY,)
-        ).fetchone():
-            raise sqlite3.DatabaseError("В исходной БД отсутствует fund_balance")
 
         # После удаления последней записи последовательность может быть больше
         # MAX(id). Не выдаём повторно старый идентификатор зала или проводки.

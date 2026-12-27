@@ -14,8 +14,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from .db_schema import FUND_BALANCE_KEY, open_existing, validate_database
+from .db_fund import (
+    FUND_BALANCE_KEY,
+    FundBalanceError,
+    change_fund_balance,
+    read_fund_balance,
+)
 from .db_schema import SCHEMA_VERSION as SCHEMA_VERSION
+from .db_schema import open_existing
 from .types import GameRefund, PollTemplate
 from .utils import next_game_moscow, normalize_telegram_username
 
@@ -118,7 +124,7 @@ def cleanup_old_backups(
 
 def init_db() -> None:
     """Проверяет готовый файл при запуске. Создание и подготовка — в db_admin."""
-    validate_database(_get_db_path())
+    open_existing(_get_db_path(), readonly=True, startup=True).close()
 
 
 @contextmanager
@@ -131,6 +137,8 @@ def _connect() -> Iterator[sqlite3.Connection]:
 
 def save_state(key: str, value: Any) -> None:
     """Сохраняет JSON-сериализуемое значение по ключу."""
+    if key == FUND_BALANCE_KEY:
+        raise FundBalanceError("Нельзя перезаписать fund_balance через save_state")
     try:
         payload: str = json.dumps(value, ensure_ascii=False)
         logging.debug(
@@ -168,6 +176,8 @@ def save_state(key: str, value: Any) -> None:
 
 def load_state(key: str, default: Any = None) -> Any:
     """Загружает состояние по ключу, возвращает default при ошибке/отсутствии."""
+    if key == FUND_BALANCE_KEY:
+        return get_fund_balance()
     try:
         logging.debug(f"Загрузка состояния для ключа: '{key}'")
         with _connect() as conn:
@@ -732,18 +742,9 @@ def add_transaction(
 
 
 def get_fund_balance() -> int:
-    """Возвращает текущий баланс кассы."""
-    try:
-        with _connect() as conn:
-            row = conn.execute(
-                "SELECT value FROM kv_store WHERE key = ?", (FUND_BALANCE_KEY,)
-            ).fetchone()
-        if row is None:
-            return 0
-        return int(row[0])
-    except (sqlite3.Error, json.JSONDecodeError, ValueError):
-        logging.exception("❌ Ошибка при получении баланса кассы")
-        return 0
+    """Неизвестный остаток нельзя показывать или использовать в расчётах как ноль."""
+    with _connect() as conn:
+        return read_fund_balance(conn)
 
 
 def update_fund_balance(amount: int) -> None:
@@ -753,24 +754,12 @@ def update_fund_balance(amount: int) -> None:
     Args:
         amount: Сумма изменения (положительная — пополнение, отрицательная — списание)
     """
-    try:
-        with _connect() as conn:
-            row = conn.execute(
-                """
-                INSERT INTO kv_store(key, value, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = CAST(kv_store.value AS INTEGER) + CAST(excluded.value AS INTEGER),
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING CAST(value AS INTEGER)
-                """,
-                (FUND_BALANCE_KEY, amount),
-            ).fetchone()
-            conn.commit()
-        new_balance = int(row[0]) if row else 0
-        logging.info(f"💰 Касса изменена на {amount:+d}, новый баланс: {new_balance}")
-    except sqlite3.Error:
-        logging.exception(f"❌ Ошибка при обновлении баланса кассы на {amount}")
+    with _connect() as conn:
+        # В составных операциях блокировку уже взяла первая запись.
+        conn.execute("BEGIN IMMEDIATE")
+        new_balance = change_fund_balance(conn, amount)
+        conn.commit()
+    logging.info(f"💰 Касса изменена на {amount:+d}, новый баланс: {new_balance}")
 
 
 def update_player_and_fund_balance_atomic(
@@ -809,16 +798,7 @@ def update_player_and_fund_balance_atomic(
                 return False
 
             # 2. Обновить баланс кассы (атомарно в той же транзакции)
-            conn.execute(
-                """
-                INSERT INTO kv_store(key, value, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = CAST(kv_store.value AS INTEGER) + CAST(excluded.value AS INTEGER),
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (FUND_BALANCE_KEY, amount),
-            )
+            change_fund_balance(conn, amount)
 
             # 3. Добавить транзакцию
             conn.execute(
@@ -1043,16 +1023,7 @@ def record_hall_payment_atomic(
                 return "duplicate"
 
             # 2. Уменьшить баланс кассы
-            conn.execute(
-                """
-                INSERT INTO kv_store(key, value, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = CAST(kv_store.value AS INTEGER) + CAST(excluded.value AS INTEGER),
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (FUND_BALANCE_KEY, -amount),
-            )
+            change_fund_balance(conn, -amount)
 
             # 3. Добавить транзакцию
             conn.execute(
@@ -1703,6 +1674,8 @@ def get_single_game_income_stats(
 def get_stats_summary(month: str | None = None) -> dict[str, Any]:
     """Сводная статистика по regular-играм."""
     start, end = _month_bounds(month)
+    # Отказ кассы не должен попадать в обработчик пустой статистики.
+    fund_balance = get_fund_balance()
     try:
         with _connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -1815,7 +1788,7 @@ def get_stats_summary(month: str | None = None) -> dict[str, Any]:
             "hall_payments_sum": int(hall_row["hall_payments_sum"] or 0)
             if hall_row
             else 0,
-            "fund_balance": get_fund_balance(),
+            "fund_balance": fund_balance,
             "monthly_polls": int(monthly_row["monthly_polls"] or 0)
             if monthly_row
             else 0,
@@ -1832,7 +1805,7 @@ def get_stats_summary(month: str | None = None) -> dict[str, Any]:
             "single_game_sum": 0,
             "topups_sum": 0,
             "hall_payments_sum": 0,
-            "fund_balance": get_fund_balance(),
+            "fund_balance": fund_balance,
             "monthly_polls": 0,
         }
 

@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> None:
     prepare.add_argument("source", type=Path)
     prepare.add_argument("path", type=Path, metavar="destination")
     validate = commands.add_parser(
-        "validate", help="Проверить схему без изменения файла"
+        "validate", help="Проверить схему, целостность и данные без изменения файла"
     )
     validate.add_argument("path", type=Path)
     args = parser.parse_args(argv)
