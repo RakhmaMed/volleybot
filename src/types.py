@@ -148,10 +148,19 @@ class GameInfo(TypedDict):
     target_month_snapshot: str | None
 
 
+class ScheduledGame(GameInfo):
+    """Игра на выбранную дату со временем из расписания, если зал ещё существует."""
+
+    game_hour_utc: int | None
+    game_minute_utc: int | None
+
+
 # --- Poll Types ---
 
 type PollTemplateId = int
 type SubscribersByTemplateId = dict[PollTemplateId, list[PlayerId]]
+type CachedPoll = dict[str, object]
+type PollState = dict[str, CachedPoll]
 
 # В модели сохранённого опроса индекс проверяет Pydantic (StrictInt),
 # а в расчётах и после проверки JSON достаточно обычного int.
@@ -222,21 +231,30 @@ class CompletedHallForm(TypedDict):
 
 
 type ChargeSource = Literal["single_game", "subscription", "none"]
+type RosterBucket = Literal["main", "reserve", "booked"]
+type GuestFreeReason = Literal["first_games", "fill_min_players", "none"]
 
 
 class GameParticipant(TypedDict):
     """Финансовый итог участия игрока в закрытой игре."""
 
     player_id: int
-    roster_bucket: Literal["main", "reserve", "booked"]
+    roster_bucket: RosterBucket
     sort_order: int
     is_subscriber: NotRequired[bool]
     is_guest: NotRequired[bool]
-    guest_free_reason: NotRequired[Literal["first_games", "fill_min_players", "none"]]
+    guest_free_reason: NotRequired[GuestFreeReason]
     charged_amount: NotRequired[int]
     charge_source: NotRequired[ChargeSource]
     balance_before: NotRequired[int | None]
     balance_after: NotRequired[int | None]
+
+
+class SingleGameCharge(TypedDict):
+    id: PlayerId
+    name: str
+    old_balance: int
+    new_balance: int
 
 
 class SingleGameIncomeRow(TypedDict):
@@ -253,6 +271,14 @@ SingleGameIncomeStats = TypedDict(
         "by_poll_template_id": dict[int, SingleGameIncomeRow],
     },
 )
+
+
+@dataclass(frozen=True)
+class PollOpenResult:
+    """При миграции меняется chat_id, но подтверждения открытия ещё нет."""
+
+    chat_id: int
+    poll_id: str | None = None
 
 
 @dataclass(frozen=True)

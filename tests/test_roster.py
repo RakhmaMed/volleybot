@@ -88,9 +88,24 @@ def test_priority_buckets_and_exact_messages(
         service._build_final_roster_text(
             roster,
             [
-                {"player_id": 1, "balance_after": 0},
-                {"player_id": 2, "balance_after": None},
-                {"player_id": 3, "balance_after": 100},
+                {
+                    "player_id": 1,
+                    "roster_bucket": "main",
+                    "sort_order": 2,
+                    "balance_after": 0,
+                },
+                {
+                    "player_id": 2,
+                    "roster_bucket": "main",
+                    "sort_order": 1,
+                    "balance_after": None,
+                },
+                {
+                    "player_id": 3,
+                    "roster_bucket": "reserve",
+                    "sort_order": 3,
+                    "balance_after": 100,
+                },
             ],
         )
         == (

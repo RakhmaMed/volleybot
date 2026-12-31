@@ -10,9 +10,9 @@ from aiogram.types import Chat, Message, Update
 from returns.result import Success
 
 from src.db2 import DB, create_game
-from src.handlers import register_handlers
 from src.poll import PollData
 from src.services import BotStateService, PollService
+lazy from src.handlers import register_handlers
 
 
 @pytest.mark.asyncio
@@ -92,21 +92,26 @@ class TestBackupHooks:
         bot.delete_message = AsyncMock()
 
         poll_service = PollService(test_db)
-        poll_service._poll_data["daily-1"] = PollData(
+        create_game(
+            test_db,
+            poll_id="daily-1",
             kind="regular",
+            status="open",
+            poll_template_id=None,
             poll_name_snapshot="Пятница",
+            question_snapshot="Игра?",
             chat_id=-1001234567890,
-            poll_msg_id=1,
-            info_msg_id=2,
-            yes_voters=[],
-            subs=[],
-        )
+            poll_message_id=1,
+            info_message_id=2,
+            opened_at="2026-03-01T10:00:00+00:00",
+        ).unwrap()
+        poll_service.load_persisted_state()
 
-        with patch("src.services.poll_service.create_backup") as create_backup_mock:
+        with patch("src.db2.create_backup") as create_backup_mock:
             create_backup_mock.return_value = Success(
                 test_db.path.with_name("daily.sqlite3")
             )
-            await poll_service.close_poll(bot, "daily-1")
+            assert await poll_service.close_poll(bot, "daily-1") is True
 
         create_backup_mock.assert_called_once_with(test_db, "daily_poll_finalize")
 
@@ -139,7 +144,7 @@ class TestBackupHooks:
             monthly_votes={},
         )
 
-        with patch("src.services.poll_service.create_backup") as create_backup_mock:
+        with patch("src.db2.create_backup") as create_backup_mock:
             create_backup_mock.return_value = Success(
                 test_db.path.with_name("monthly.sqlite3")
             )

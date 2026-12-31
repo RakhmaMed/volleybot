@@ -96,12 +96,13 @@ def create_poll_job(
                 return
             if _upcoming_game_is_skipped(db, poll_template_id):
                 return
-            new_chat_id = await poll_service.open_regular_poll(
+            result = await poll_service.open_regular_poll(
                 bot,
                 chat_id,
                 poll_template_id,
                 bot_state_service.is_enabled(),
             )
+            new_chat_id = result.chat_id
         if new_chat_id != chat_id:
             bot_state_service.set_chat_id(new_chat_id)
 
