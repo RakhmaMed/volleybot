@@ -1,7 +1,5 @@
 """Загрузка конфигурации из переменных окружения (.env) с использованием pydantic-settings."""
 
-from __future__ import annotations
-
 import logging
 
 from pydantic import Field, field_validator, model_validator

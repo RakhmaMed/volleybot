@@ -34,3 +34,4 @@ htmlcov/
 local_scripts
 
 .*
+!.python-version

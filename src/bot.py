@@ -2,10 +2,8 @@
 Telegram-бот для организации опросов.
 Точка входа приложения.
 
-Требования: Python 3.14, aiogram 3.x
+Версии Python и зависимости указаны в pyproject.toml.
 """
-
-from __future__ import annotations
 
 import asyncio
 import logging

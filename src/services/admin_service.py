@@ -1,7 +1,5 @@
 """Сервис для управления и проверки администраторов группы."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import time

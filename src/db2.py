@@ -1,5 +1,4 @@
 """Объект управления базой данных"""
-from __future__ import annotations
 
 import json
 import logging

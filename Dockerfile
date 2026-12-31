@@ -1,7 +1,7 @@
-FROM python:3.14-slim
+FROM python:3.15.3-slim
 
 # Берем готовый бинарь uv из официального образа, чтобы не ставить его через curl/pip
-COPY --from=ghcr.io/astral-sh/uv:0.11.24 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
 
 # Устанавливаем рабочую директорию
 WORKDIR /app

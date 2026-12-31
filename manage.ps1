@@ -14,50 +14,6 @@ $CONTAINER_NAME = "volleybot"
 $IMAGE_NAME = "volleybot:latest"
 $PORT = "127.0.0.1:8443:8443"
 
-# Подбираем Python 3.14, оставляя 3.13 как совместимый запасной вариант
-function Get-CompatiblePython {
-    if ($env:UV_PYTHON) {
-        return $env:UV_PYTHON
-    }
-
-    $candidates = @(
-        @{ Cmd = @("py", "-3.14") },
-        @{ Cmd = @("python3.14") },
-        @{ Cmd = @("python3") },
-        @{ Cmd = @("py", "-3.13") },
-        @{ Cmd = @("python3.13") },
-        @{ Cmd = @("python") }
-    )
-
-    foreach ($candidate in $candidates) {
-        $cmd = $candidate.Cmd
-        $exe = $cmd[0]
-        if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) {
-            continue
-        }
-
-        $args = @()
-        if ($cmd.Count -gt 1) {
-            $args = $cmd[1..($cmd.Count - 1)]
-        }
-
-        try {
-            $versionOut = & $exe @args "-c" "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
-            if ($LASTEXITCODE -ne 0) { continue }
-            $parts = $versionOut.Trim().Split(".")
-            if ($parts[0] -eq "3" -and [int]$parts[1] -ge 13 -and [int]$parts[1] -le 14) {
-                $pathOut = & $exe @args "-c" "import sys; print(sys.executable)"
-                if ($LASTEXITCODE -eq 0 -and $pathOut) {
-                    return $pathOut.Trim()
-                }
-            }
-        } catch {
-            continue
-        }
-    }
-
-    return $null
-}
 
 # Функция помощи
 function Show-Help {
@@ -116,7 +72,7 @@ function Setup-Environment {
     Write-Host ""
 
     # Проверка наличия uv
-    Write-Host "[1/4] Проверка uv..." -ForegroundColor Yellow
+    Write-Host "[1/2] Проверка uv..." -ForegroundColor Yellow
     if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
         Write-Host "❌ uv не найден. Устанавливаю uv..." -ForegroundColor Yellow
         powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
@@ -132,37 +88,9 @@ function Setup-Environment {
     }
     Write-Host "✓ uv найден" -ForegroundColor Green
 
-    # Выбор совместимой версии Python
-    $pythonPath = Get-CompatiblePython
-    if (-not $pythonPath) {
-        Write-Host "❌ Не найден совместимый Python (нужен 3.14 или 3.13)." -ForegroundColor Red
-        Write-Host "Установите Python 3.14/3.13 или задайте переменную окружения UV_PYTHON с путём до интерпретатора." -ForegroundColor Yellow
-        exit 1
-    }
-    $pythonVersion = & $pythonPath "-c" "import sys; print('.'.join(map(str, sys.version_info[:3])))"
-    Write-Host "Используем Python: $pythonPath (версия $pythonVersion)" -ForegroundColor Gray
-    $oldUvPython = $env:UV_PYTHON
-    $env:UV_PYTHON = $pythonPath
-
-    # Создание виртуального окружения
+    # uv выбирает Python по .python-version или явному UV_PYTHON и сам создаёт .venv.
     Write-Host ""
-    Write-Host "[2/4] Создание виртуального окружения..." -ForegroundColor Yellow
-    uv venv --python $pythonPath --clear
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "❌ Ошибка при создании виртуального окружения" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "✓ Виртуальное окружение создано" -ForegroundColor Green
-
-    # Активация виртуального окружения
-    Write-Host ""
-    Write-Host "[3/4] Активация виртуального окружения..." -ForegroundColor Yellow
-    & .\.venv\Scripts\Activate.ps1
-    Write-Host "✓ Виртуальное окружение активировано" -ForegroundColor Green
-
-    # Установка зависимостей
-    Write-Host ""
-    Write-Host "[4/4] Установка зависимостей..." -ForegroundColor Yellow
+    Write-Host "[2/2] Подготовка окружения и установка зависимостей..." -ForegroundColor Yellow
     uv sync --locked
     if ($LASTEXITCODE -ne 0) {
         Write-Host "❌ Ошибка при установке зависимостей" -ForegroundColor Red
@@ -182,7 +110,6 @@ function Setup-Environment {
     Write-Host "Или используйте:" -ForegroundColor White
     Write-Host "  .\manage.ps1 test" -ForegroundColor Gray
     Write-Host ""
-    $env:UV_PYTHON = $oldUvPython
 }
 
 # Запуск тестов

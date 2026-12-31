@@ -1,7 +1,5 @@
 """Вспомогательные функции."""
 
-from __future__ import annotations
-
 import asyncio
 import calendar
 import functools

@@ -1,7 +1,5 @@
 """Модели и утилиты для работы с опросами."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 

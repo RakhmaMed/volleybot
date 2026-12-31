@@ -2,8 +2,6 @@
 
 # VERSION MARKER: 2026-01-28-v2 - Добавлено детальное логирование callback_query
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import logging

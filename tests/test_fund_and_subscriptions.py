@@ -1,5 +1,4 @@
 """Тесты для кассы, оплаты залов, /restore и расчёта абонементов."""
-from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 

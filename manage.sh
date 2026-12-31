@@ -46,38 +46,6 @@ require_flyctl() {
     fi
 }
 
-# Подбираем Python 3.14, оставляя 3.13 как совместимый запасной вариант
-find_compatible_python() {
-    if [ -n "$UV_PYTHON" ]; then
-        echo "$UV_PYTHON"
-        return
-    fi
-
-    local candidates=("python3.14" "python3" "python3.13" "python")
-    local chosen=""
-
-    for cmd in "${candidates[@]}"; do
-        if command -v "$cmd" >/dev/null 2>&1; then
-            local version major minor
-            version=$("$cmd" - <<'PY'
-import sys
-print(f"{sys.version_info.major}.{sys.version_info.minor}")
-PY
-)
-            major=${version%%.*}
-            minor=${version#*.}
-
-            if [ "$major" -eq 3 ] && [ "$minor" -ge 13 ] && [ "$minor" -le 14 ]; then
-                chosen="$cmd"
-                break
-            fi
-        fi
-    done
-
-    if [ -n "$chosen" ]; then
-        echo "$chosen"
-    fi
-}
 
 # Функция помощи
 show_help() {
@@ -196,11 +164,11 @@ setup_environment() {
     echo ""
 
     # Проверка наличия uv
-    echo -e "${YELLOW}[1/4] Проверка uv...${NC}"
+    echo -e "${YELLOW}[1/2] Проверка uv...${NC}"
     if ! command -v uv &> /dev/null; then
         echo -e "${YELLOW}❌ uv не найден. Устанавливаю uv...${NC}"
         curl -LsSf https://astral.sh/uv/install.sh | sh
-        export PATH="$HOME/.cargo/bin:$PATH"
+        export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
         if ! command -v uv &> /dev/null; then
             echo -e "${RED}❌ Не удалось установить uv. Установите вручную:${NC}"
@@ -210,36 +178,10 @@ setup_environment() {
     fi
     echo -e "${GREEN}✓ uv найден${NC}"
 
-    # Выбор совместимой версии Python
-    PYTHON_BIN=$(find_compatible_python)
-    if [ -z "$PYTHON_BIN" ]; then
-        echo -e "${RED}❌ Не найден совместимый Python (нужен 3.14 или 3.13).${NC}"
-        echo -e "${YELLOW}Установите Python 3.14/3.13 или задайте переменную UV_PYTHON с путём до интерпретатора.${NC}"
-        exit 1
-    fi
-    PYTHON_VERSION=$("$PYTHON_BIN" - <<'PY'
-import sys
-print(".".join(map(str, sys.version_info[:3])))
-PY
-)
-    echo -e "${GRAY}Используем Python: ${PYTHON_BIN} (версия ${PYTHON_VERSION})${NC}"
-
-    # Создание виртуального окружения
+    # uv выбирает Python по .python-version или явному UV_PYTHON и сам создаёт .venv.
     echo ""
-    echo -e "${YELLOW}[2/4] Создание виртуального окружения...${NC}"
-    UV_PYTHON="$PYTHON_BIN" uv venv --clear
-    echo -e "${GREEN}✓ Виртуальное окружение создано${NC}"
-
-    # Активация виртуального окружения
-    echo ""
-    echo -e "${YELLOW}[3/4] Активация виртуального окружения...${NC}"
-    source .venv/bin/activate
-    echo -e "${GREEN}✓ Виртуальное окружение активировано${NC}"
-
-    # Установка зависимостей
-    echo ""
-    echo -e "${YELLOW}[4/4] Установка зависимостей...${NC}"
-    UV_PYTHON=".venv/bin/python" uv sync --locked
+    echo -e "${YELLOW}[2/2] Подготовка окружения и установка зависимостей...${NC}"
+    uv sync --locked
     echo -e "${GREEN}✓ Зависимости установлены${NC}"
 
     echo ""
