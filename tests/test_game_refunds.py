@@ -202,7 +202,16 @@ def test_combo_reuses_original_calendar_and_rounds_cumulative_refunds():
     assert links == [(str(day), charge_id, hall) for day in paid_fridays]
 
 
-def test_bulk_refund_rolls_back_everything_on_late_failure():
+@pytest.mark.parametrize(
+    "step",
+    [
+        "UPDATE ON games WHEN NEW.poll_id = 'other'",
+        "INSERT ON transactions WHEN NEW.player_id = 2",
+        "UPDATE ON players WHEN NEW.id = 2",
+        "INSERT ON game_skips",
+    ],
+)
+def test_bulk_refund_rolls_back_everything_on_each_step(step: str) -> None:
     first = _hall()
     second = _hall("Другой зал")
     _closed(first)
@@ -210,19 +219,24 @@ def test_bulk_refund_rolls_back_everything_on_late_failure():
     db.save_game_participants("game", [_participant(1, "single_game", 100)])
     db.save_game_participants("other", [_participant(2, "single_game", 150)])
     plan = plan_cancellation(DAY, None)
+    assert plan is not None
     with db._connect() as conn:
-        conn.execute("""
-            CREATE TRIGGER fail_second BEFORE INSERT ON transactions WHEN NEW.player_id = 2
-            BEGIN SELECT RAISE(ABORT, 'test failure'); END
+        # Сбой после изменения второй игры, проводки, баланса или записи
+        # исключения не должен оставить даже частично применённый возврат.
+        conn.execute(f"""
+            CREATE TRIGGER fail_step AFTER {step}
+            BEGIN SELECT RAISE(FAIL, 'сбой возврата'); END
         """)
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(sqlite3.IntegrityError, match="сбой возврата"):
         _apply(plan)
-    assert db.get_game("game")["status"] == "closed"
-    assert db.get_game("other")["status"] == "closed"
+    for poll_id in ("game", "other"):
+        game = db.get_game(poll_id)
+        assert game is not None and game["status"] == "closed"
     assert db.get_game_skips() == []
     assert _balance(1) == _balance(2) == 0
     with db._connect() as conn:
-        conn.execute("DROP TRIGGER fail_second")
+        assert conn.execute("SELECT * FROM transactions").fetchall() == []
+        conn.execute("DROP TRIGGER fail_step")
     _apply(plan)
     with pytest.raises(ValueError, match="уже отменена"):
         _apply(plan)

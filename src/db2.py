@@ -129,37 +129,31 @@ def map_sqlite_error(error: sqlite3.Error, *, operation: str) -> DBError:
             )
 
 
-def _rollback_best_effort(
-    conn: sqlite3.Connection,
-    *,
-    operation_name: str,
-) -> None:
-    """Пытается выполнить откат транзакции, логируя ошибки."""
-    if not conn.in_transaction:
-        return
+type _DBOperation[T, **P] = Callable[Concatenate[DB, P], DBResult[T]]
 
-    try:
-        conn.execute("ROLLBACK")
-    except sqlite3.Error:
-        # Ошибка rollback означает, что состоянию сconnection
-        # больше нельзя полностью доверять.
-        LOGGER.exception(
-            "Не удалось откатить транзакцию %s",
-            operation_name,
-        )
 
-def query[T, **P](operation: Callable[Concatenate[DB, P], DBResult[T]]) \
-        -> Callable[Concatenate[DB, P], DBResult[T]]:
+def query[T, **P](operation: _DBOperation[T, P]) -> _DBOperation[T, P]:
+    """Один SELECT не требует отдельной транзакции и не завершает чужую."""
+
     @wraps(operation)
     def wrapper(db: DB, *args: P.args, **kwargs: P.kwargs) -> DBResult[T]:
         try:
             return operation(db, *args, **kwargs)
         except sqlite3.Error as error:
-            return Failure(
-                map_sqlite_error(error, operation=operation.__name__)
-            )
+            return Failure(map_sqlite_error(error, operation=operation.__name__))
 
     return wrapper
+
+
+def _rollback_best_effort(conn: sqlite3.Connection, *, operation_name: str) -> None:
+    try:
+        # SQLite мог уже откатить запись сам. Даже проверка состояния может
+        # завершиться ошибкой, если соединение закрылось во время операции.
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        LOGGER.exception("Не удалось откатить транзакцию %s", operation_name)
+
 
 def run_transaction[T](
     db: DB,
@@ -168,69 +162,62 @@ def run_transaction[T](
     operation: Callable[[], DBResult[T]],
     mode: TransactionMode = TransactionMode.IMMEDIATE,
 ) -> DBResult[T]:
+    """Только владелец успешного BEGIN вправе завершить транзакцию."""
     conn = db.conn
-
-    # В первой версии вложенные тразакции запрещены.
-    # Позже здесь можно использовать SAVEPOINT.
-    if conn.in_transaction:
-        return Failure(
-            InvariantViolation(
-                f"Операция {operation_name} пытается начать "
-                "вложенную транзакцию без SAVEPOINT"
-            )
-        )
-
     try:
-        # Граница транзакции начинается здесь
-        conn.execute(f"BEGIN {mode}")
-
-        # Здесь вызывается исходная декорированная функция
-        #
-        # Любой sqlite3.Error из любого внутреннего conn.execute())
-        # поднимается обратно сюда.
-        result = operation()
-
-        match result:
-            case Success(_):
-                conn.execute("COMMIT")
-            case Failure(_):
-                conn.execute("ROLLBACK")
-            case _:
-                conn.execute("ROLLBACK")
-                raise TypeError(
-                    f"{operation_name} вернула не Result: {type(result).__name__}"
+        if conn.in_transaction:
+            return Failure(
+                InvariantViolation(
+                    f"Операция {operation_name} пытается начать "
+                    "вложенную транзакцию без SAVEPOINT"
                 )
-        return result
+            )
+
+        conn.execute(f"BEGIN {mode.value}")
+        try:
+            result = operation()
+            match result:
+                case Success(_):
+                    conn.execute("COMMIT")
+                case Failure(_):
+                    conn.execute("ROLLBACK")
+                case _:
+                    raise TypeError(
+                        f"{operation_name} вернула не Result: {type(result).__name__}"
+                    )
+            return result
+        except BaseException:
+            # Ошибка COMMIT и отмена задачи тоже требуют отката. Только ошибки
+            # SQLite преобразуем в Failure, остальные возвращаем вызывающему коду.
+            _rollback_best_effort(conn, operation_name=operation_name)
+            raise
     except sqlite3.Error as error:
-        # Сюда попадают ошибки из:
-        #
-        # - BEGIN;
-        # - любого SQL-запроса внутри operation();
-        # - COMMIT;
-        # - ROLLBACK из Failure-ветки.
-        _rollback_best_effort(conn, operation_name=operation_name)
         return Failure(map_sqlite_error(error, operation=operation_name))
-    except BaseException:
-        # Неожиданный programmer bug тоже не должен оставлять
-        # транзакцию открытой.
-        _rollback_best_effort(
-            conn,
-            operation_name=operation_name,
+
+
+def read_snapshot[T, **P](operation: _DBOperation[T, P]) -> _DBOperation[T, P]:
+    """Несколько SELECT на одном снимке без резервирования права записи."""
+
+    @query
+    @wraps(operation)
+    def wrapper(db: DB, *args: P.args, **kwargs: P.kwargs) -> DBResult[T]:
+        # Внешняя операция уже обеспечивает согласованность. В этом случае
+        # даже при ошибке чтения решение об откате остаётся за ней.
+        if db.conn.in_transaction:
+            return operation(db, *args, **kwargs)
+        return run_transaction(
+            db,
+            operation_name=operation.__name__,
+            operation=lambda: operation(db, *args, **kwargs),
+            mode=TransactionMode.DEFERRED,
         )
 
-        # Но AttributeError, TypeError, KeyboardInterrupt и прочие
-        # неожиданные ошибки нельзя маскировать как DBError.
-        raise
+    return wrapper
 
 
-def transactional[T, **P](
-    operation: Callable[Concatenate[DB, P], DBResult[T]],
-) -> Callable[Concatenate[DB, P], DBResult[T]]:
-    """Выполняет callback в транзакции и возвращает его результат.
+def transactional[T, **P](operation: _DBOperation[T, P]) -> _DBOperation[T, P]:
+    """Запись резервирует право изменения БД до первого чтения."""
 
-    Callback получает соединение и может выполнить несколько SQL-запросов.
-    Все их изменения фиксируются одним commit либо полностью отменяются при ошибке.
-    """
     @wraps(operation)
     def wrapper(db: DB, *args: P.args, **kwargs: P.kwargs) -> DBResult[T]:
         return run_transaction(
@@ -280,7 +267,7 @@ def save_state(db: DB, key: str, value: object) -> DBResult[None]:
     ).map(persist)
 
 
-@transactional
+@query
 def load_state(
     db: DB,
     key: str,
@@ -324,7 +311,7 @@ def insert_player(db: DB, player_id: int) -> DBResult[None]:
     )
     return Success(None)
 
-@transactional
+@query
 def get_all_players(db: DB) -> DBResult[list[Player]]:
     cursor = db.conn.execute(
         "SELECT id, name, fullname, ball_donate, is_guest, balance FROM players"
@@ -332,7 +319,7 @@ def get_all_players(db: DB) -> DBResult[list[Player]]:
     return Success([_player_from_row(row) for row in cursor.fetchall()])
 
 
-@transactional
+@query
 def get_players_with_balance(db: DB) -> DBResult[list[Player]]:
     cursor = db.conn.execute(
         "SELECT id, name, fullname, ball_donate, is_guest, balance FROM players "
@@ -408,7 +395,7 @@ def set_player_guest(db: DB, user_id: int, is_guest: bool) -> DBResult[None]:
         return Success(None)
     return Failure(NotFound(entity="player", key=user_id))
 
-@transactional
+@query
 def get_guest_players(db: DB) -> DBResult[list[Player]]:
     cursor = db.conn.execute(
         """
@@ -421,7 +408,7 @@ def get_guest_players(db: DB) -> DBResult[list[Player]]:
     return Success([_player_from_row(row) for row in cursor.fetchall()])
 
 
-@transactional
+@query
 def find_player_by_name(db: DB, query: str) -> DBResult[list[Player]]:
     """Ищет игроков по части имени или fullname."""
     pattern = f"%{query}%"
@@ -492,7 +479,7 @@ def _templates_with_subscribers(db: DB, rows: list[sqlite3.Row]) -> list[PollTem
     return [makePollTemplate(row, subs[row["id"]]) for row in rows]
 
 
-@transactional
+@read_snapshot
 def get_poll_templates(db: DB) -> DBResult[list[PollTemplate]]:
     """Возвращает все шаблоны опросов из БД."""
     rows = db.conn.execute("SELECT * FROM poll_templates ORDER BY id").fetchall()
@@ -678,7 +665,7 @@ def add_transaction(
 
 # ── Fund (касса) ────────────────────────────────────────────────────────────
 
-@transactional
+@query
 def get_fund_balance(db: DB) -> DBResult[int]:
     """Возвращает текущий баланс кассы."""
     return Success(read_fund_balance(db.conn))
@@ -800,7 +787,7 @@ def update_player_and_transaction_atomic(
 
 # ── Hall payments (оплата залов) ─────────────────────────────────────────────
 
-@transactional
+@read_snapshot
 def get_unpaid_halls(db: DB, month: str) -> DBResult[list[PollTemplate]]:
     """
     Возвращает платные залы (cost_per_game > 0), ещё не оплаченные в данном месяце.
@@ -1051,7 +1038,7 @@ def save_monthly_vote(db: DB, game_poll_id: str, player_id: int, option_ids: lis
     return Success(None)
 
 
-@transactional
+@query
 def load_monthly_votes(db: DB, game_poll_id: str) -> DBResult[MonthlyVotes]:
     """Возвращает все голоса либо ошибку, но никогда не частичный результат."""
     return read_monthly_votes(db.conn, _poll_id(game_poll_id))
@@ -1104,7 +1091,7 @@ def get_game(db: DB, poll_id: str) -> DBResult[GameInfo]:
     return Success(_make_game_info(row))
 
 
-@transactional
+@query
 def get_open_games(db: DB) -> DBResult[list[GameInfo]]:
     """Возвращает все открытые игры."""
     rows = db.conn.execute(
@@ -1113,7 +1100,7 @@ def get_open_games(db: DB) -> DBResult[list[GameInfo]]:
     return Success([_make_game_info(row) for row in rows])
 
 
-@transactional
+@query
 def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[GameInfo | None]:
     """Перед созданием опроса отсутствие открытой игры — нормальный результат."""
     row = db.conn.execute(
@@ -1132,7 +1119,7 @@ def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[Game
     return Success(_make_game_info(row) if row is not None else None)
 
 
-@transactional
+@query
 def get_open_monthly_game(db: DB) -> DBResult[GameInfo | None]:
     """Возвращает открытый месячный опрос или Success(None)."""
     row = db.conn.execute(
@@ -1181,7 +1168,7 @@ def save_game_participants(
     return Success(None)
 
 
-@transactional
+@query
 def count_player_regular_participations(db: DB, player_id: int) -> DBResult[int]:
     """Считает прошлые участия игрока в regular-играх в main/reserve."""
     row = db.conn.execute(
@@ -1239,7 +1226,7 @@ def _stats_from_row(row: sqlite3.Row, balance: int) -> PlayerStats:
         "balance": balance,
     }
 
-@transactional
+@read_snapshot
 def get_single_game_income_stats(
     db: DB, months_back: int = 3, before_month: str = ""
 ) -> DBResult[SingleGameIncomeStats]:
@@ -1332,7 +1319,7 @@ _CLOSED_GAME_STATS = """
 """
 
 
-@transactional
+@read_snapshot
 def get_stats_summary(db: DB, month: str = "") -> DBResult[GamePollStatsSummary]:
     """Сводная статистика по regular-играм."""
     start, end = _month_bounds(month)
@@ -1375,7 +1362,7 @@ def get_stats_summary(db: DB, month: str = "") -> DBResult[GamePollStatsSummary]
     })
 
 
-@transactional
+@read_snapshot
 def get_poll_stats(db: DB, poll_template_id: int, month: str = "") \
     -> DBResult[GamePollStats]:
     """Статистика по одному залу."""
@@ -1410,7 +1397,7 @@ def get_poll_stats(db: DB, poll_template_id: int, month: str = "") \
         "poll_name_snapshot": last["poll_name_snapshot"] if last else "",
     })
 
-@transactional
+@read_snapshot
 def get_player_stats(
     db: DB,
     player_id: int,
