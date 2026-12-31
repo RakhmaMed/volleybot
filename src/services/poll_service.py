@@ -31,7 +31,15 @@ from ..config import (
     RESERVE_PLAYERS,
 )
 from ..db2 import DB, POLL_STATE_KEY
-from ..poll import PollData, PollRoster, VoterInfo, build_regular_poll_roster
+from ..poll import (
+    PollData,
+    PollRoster,
+    PollRosterEntry,
+    VoterInfo,
+    build_regular_poll_roster,
+    link_by_id,
+    read_roster_profiles,
+)
 from ..types import (
     DBResult,
     GameInfo,
@@ -41,6 +49,8 @@ from ..types import (
     InvariantViolation,
     MonthlyVotes,
     NotFound,
+    Player,
+    PlayerId,
     PollCreationSpec,
     PollTemplate,
     PollTemplateId,
@@ -57,7 +67,6 @@ from ..utils import (
     is_game_skipped,
     monthly_game_schedule,
     next_game_moscow,
-    normalize_telegram_username,
     retry_async,
     save_error_dump,
 )
@@ -71,15 +80,12 @@ lazy from ..db import (
     count_player_regular_participations,
     create_backup,
     create_game,
-    ensure_player,
     get_fund_balance,
     get_game,
     get_game_skips,
     get_monthly_game_by_target_month,
     get_open_game_by_template_id,
     get_open_monthly_game,
-    get_player_balance,
-    get_player_info,
     get_poll_templates,
     get_regular_games_for_date,
     get_single_game_income_stats,
@@ -847,17 +853,14 @@ class PollService:
         normalized_voters = self._normalize_voter_timestamps(
             data.yes_voters, data.opened_at
         )
+        roster = build_regular_poll_roster(self._db, data)
         if normalized_voters != data.yes_voters:
             data.yes_voters = normalized_voters
-        return build_regular_poll_roster(self._db, data)
+        return roster
 
-    def _format_roster_entry_name(self, entry: Any) -> str:
-        player = get_player_info(self._db, entry.player_id)
-        if player is None:
-            return escape_html(entry.rendered_name)
-
-        username = normalize_telegram_username(player.get("name"))
-        if username:
+    @staticmethod
+    def _format_roster_entry_name(entry: PollRosterEntry, by_id: bool) -> str:
+        if not by_id:
             return escape_html(entry.rendered_name)
 
         return format_player_link(
@@ -869,39 +872,11 @@ class PollService:
             entry.player_id,
         )
 
-    def _format_roster_lines(self, entries: list[Any]) -> str:
+    def _format_roster_lines(self, entries: list[PollRosterEntry]) -> str:
         return "\n".join(
-            f"{index}) {self._format_roster_entry_name(entry)}"
+            f"{index}) {self._format_roster_entry_name(entry, entry.link_by_id)}"
             for index, entry in enumerate(entries, start=1)
         )
-
-    def _format_roster_lines_with_balances(
-        self, entries: list[Any], charge_by_player: dict[int, dict[str, Any]]
-    ) -> str:
-        return "\n".join(
-            f"{index}) {self._format_roster_entry_with_balance(entry, charge_by_player)}"
-            for index, entry in enumerate(entries, start=1)
-        )
-
-    def _format_roster_entry_with_balance(
-        self, entry: Any, charge_by_player: dict[int, dict[str, Any]]
-    ) -> str:
-        name = self._format_roster_entry_name(entry)
-        balance = self._get_final_balance_for_entry(entry, charge_by_player)
-        return f"{name} ({balance}₽)"
-
-    def _get_final_balance_for_entry(
-        self, entry: Any, charge_by_player: dict[int, dict[str, Any]]
-    ) -> int:
-        charge = charge_by_player.get(int(entry.player_id), {})
-        balance_after = charge.get("balance_after")
-        if balance_after is not None:
-            return int(balance_after)
-
-        player = get_player_balance(self._db, entry.player_id)
-        if player is None:
-            return 0
-        return int(player.get("balance", 0) or 0)
 
     def _build_live_roster_text(self, roster: PollRoster) -> str:
         """Строит промежуточный текст списка игроков из готового состава."""
@@ -939,38 +914,57 @@ class PollService:
         if roster.total == 0:
             return "📊 <b>Голосование завершено</b>\n\nНикто не записался."
 
-        charge_by_player = {int(row["player_id"]): row for row in charge_rows}
+        # Между сборкой состава и публикацией проходят списания. Для ссылки
+        # и текущего остатка достаточно одного свежего профиля на игрока.
+        profiles = require_state(
+            "Профили после списаний",
+            read_roster_profiles(self._db, (e.player_id for e in roster.entries)),
+        )
+        balances = {row["player_id"]: row.get("balance_after") for row in charge_rows}
+
+        def lines(entries: list[PollRosterEntry]) -> str:
+            result: list[str] = []
+            for index, entry in enumerate(entries, start=1):
+                player = profiles.get(entry.player_id)
+                name = self._format_roster_entry_name(entry, link_by_id(player))
+                balance = balances.get(entry.player_id)
+                if balance is None:
+                    # Для старого голоса без счёта сохраняем прежний текст.
+                    # При ошибке чтения профилей до форматирования не дойдём.
+                    balance = player["balance"] if player is not None else 0
+                result.append(f"{index}) {name} ({balance}₽)")
+            return "\n".join(result)
 
         if roster.total < MIN_PLAYERS:
             text = (
                 f"📊 <b>Голосование завершено:</b> {roster.total}/{MIN_PLAYERS}\n\n"
                 "<b>Записались:</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.entries, charge_by_player)}"
+                f"{lines(roster.entries)}"
                 "\n\n⚠️ <b>Не хватает игроков!</b>"
             )
         elif not roster.reserve_entries and not roster.booked_entries:
             text = (
                 "📊 <b>Голосование завершено</b> ✅\n\n"
                 f"<b>Основной состав ({len(roster.main_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.main_entries, charge_by_player)}"
+                f"{lines(roster.main_entries)}"
             )
         elif not roster.booked_entries:
             text = (
                 "📊 <b>Голосование завершено</b> ✅\n\n"
                 f"<b>Основной состав ({len(roster.main_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.main_entries, charge_by_player)}"
+                f"{lines(roster.main_entries)}"
                 f"\n\n🕗 <b>Запасные ({len(roster.reserve_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.reserve_entries, charge_by_player)}"
+                f"{lines(roster.reserve_entries)}"
             )
         else:
             text = (
                 "📊 <b>Голосование завершено</b> ✅\n\n"
                 f"<b>Основной состав ({len(roster.main_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.main_entries, charge_by_player)}"
+                f"{lines(roster.main_entries)}"
                 f"\n\n🕗 <b>Запасные ({len(roster.reserve_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.reserve_entries, charge_by_player)}"
+                f"{lines(roster.reserve_entries)}"
                 f"\n\n🎫 <b>Лист ожидания ({len(roster.booked_entries)}):</b>\n"
-                f"{self._format_roster_lines_with_balances(roster.booked_entries, charge_by_player)}"
+                f"{lines(roster.booked_entries)}"
                 "\n\n⚠️ <b>Превышен лимит игроков!</b>\n"
                 "Игроков в листе ожидания просим остаться дома и не нарушать правила."
             )
@@ -1801,6 +1795,13 @@ class PollService:
 
     # ── Вспомогательные методы для абонемента ────────────────────────────────
 
+    def _subscription_player(self, player_id: PlayerId) -> Player:
+        # В отчёте нужны и имя, и исходный баланс. Отдельный запрос остатка
+        # мог бы прочитать уже другую версию профиля.
+        key = f"players.{player_id}"
+        require_state(key, db2.ensure_player(self._db, player_id))
+        return require_state(key, db2.get_player_info(self._db, player_id))
+
     def _apply_subscription_charges(
         self, result: SubscriptionResult, month: str
     ) -> list[dict[str, Any]]:
@@ -1808,9 +1809,8 @@ class PollService:
         charged: list[dict[str, Any]] = []
         halls = {hall.name: hall for hall in result.paid_polls}
         for charge in result.subscriber_charges:
-            ensure_player(self._db, charge.user_id)
-            player_data = get_player_balance(self._db, charge.user_id)
-            old_balance = player_data.get("balance", 0) if player_data else 0
+            player = self._subscription_player(charge.user_id)
+            old_balance = player["balance"]
 
             # Фиксируем состав комбо и знаменатель расчёта до последующих отмен.
             snapshot = {
@@ -1832,22 +1832,12 @@ class PollService:
                 continue
             new_balance = old_balance - charge.total
 
-            player_name = ""
-            if player_data:
-                player_name = (
-                    player_data.get("fullname")
-                    or player_data.get("name")
-                    or f"ID: {charge.user_id}"
-                )
-            else:
-                player_name = f"ID: {charge.user_id}"
-
             charged.append(
                 {
                     "user_id": charge.user_id,
-                    "name": player_name,
-                    "username": player_data.get("name") if player_data else None,
-                    "fullname": player_data.get("fullname") if player_data else None,
+                    "name": player["fullname"] or player["name"] or f"ID: {charge.user_id}",
+                    "username": player["name"],
+                    "fullname": player["fullname"],
                     "halls": charge.halls,
                     "amount": charge.total,
                     "old_balance": old_balance,
@@ -1984,6 +1974,15 @@ class PollService:
         text += f"\n💸 Ожидаемая сумма к оплате: <b>{total_due} ₽</b>"
         return text
 
+    def _balance_before_single_game(self, entry: PollRosterEntry) -> int:
+        # После ensure_player отсутствие счёта уже не является допустимым
+        # старым голосом без профиля. Списывать можно только от известной суммы.
+        key = f"players.{entry.player_id}"
+        require_state(
+            key, db2.ensure_player(self._db, entry.player_id, entry.rendered_name)
+        )
+        return require_state(key, db2.get_player_balance(self._db, entry.player_id))
+
     async def _process_payment_deduction(
         self,
         bot: Bot,
@@ -2039,7 +2038,7 @@ class PollService:
         booked_count = 0
 
         def append_participant_finance_row(
-            entry: Any,
+            entry: PollRosterEntry,
             *,
             is_subscriber: bool,
             is_guest: bool | None = None,
@@ -2115,12 +2114,7 @@ class PollService:
                     )
                     continue
 
-            # Убеждаемся, что игрок есть в БД
-            ensure_player(self._db, entry.player_id, entry.rendered_name)
-
-            # Получаем текущий баланс (get_player_balance возвращает dict с ключом "balance" или None)
-            player_data = get_player_balance(self._db, entry.player_id)
-            old_balance = player_data.get("balance", 0) if player_data else 0
+            old_balance = self._balance_before_single_game(entry)
 
             # Списываем средства
             update_player_balance(self._db, entry.player_id, -cost)

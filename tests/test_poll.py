@@ -1,37 +1,40 @@
 """Тесты для модуля poll и PollService."""
 
 import json
+from contextlib import closing
 from datetime import datetime
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramMigrateToChat
 from aiogram.methods import SendPoll
-from src.db import (
+from returns.result import Failure, Success
+
+# Открытие, закрытие и списания переводятся отдельно от построения состава.
+lazy from src.db import (
     add_game_skip,
     close_game,
     create_game,
-    ensure_player,
     get_game,
-    get_player_balance,
     save_game_participants,
     save_poll_template,
-    update_player_balance,
 )
 
+from src import db2
 from src.config import MAX_PLAYERS, MIN_PLAYERS, RESERVE_PLAYERS
 from src.db2 import DB
 from src.poll import (
     PollData,
+    PollRoster,
     VoterInfo,
     build_regular_poll_roster,
     sort_voters_by_update_id,
 )
 from src.services import PollService
 from src.services.poll_service import calculate_subscription
-from src.types import PollCreationSpec
+from src.services.state import StateError
+from src.types import DBResult, NotFound, Player, PollCreationSpec, StorageFailure
 from tests.poll_templates import make_poll_template
 
 
@@ -41,8 +44,8 @@ def _build_roster(
     *,
     subs: list[int] | None = None,
     opened_at: str = "2026-04-01T10:00:00+00:00",
-    now: Any | None = None,
-) -> Any:
+    now: datetime | None = None,
+) -> PollRoster:
     return build_regular_poll_roster(
         test_db,
         PollData(
@@ -231,6 +234,144 @@ def test_build_regular_poll_roster_guests_wait_when_group_has_18_players(test_db
     assert guest.roster_bucket == "reserve"
 
 
+class TestRosterProfiles:
+    def test_profiles_are_read_once_per_snapshot(self, test_db: DB) -> None:
+        # Переименование и платёж попадают в WAL между чтением двух игроков.
+        # Список должен целиком остаться прежним, а итог уже видеть платёж.
+        assert test_db.conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db2.ensure_player(test_db, 1, "first", "Первый").unwrap()
+        db2.ensure_player(test_db, 2, None, "Вторая").unwrap()
+        voters = [VoterInfo(id=1, name="A"), VoterInfo(id=2, name="B")]
+        service = PollService(test_db)
+        read_player = db2.get_player_info
+        reads: list[int] = []
+        with closing(DB(test_db.path)) as writer:
+            writer.conn.execute("PRAGMA busy_timeout = 0")
+
+            def read(db: DB, user_id: int) -> DBResult[Player]:
+                result = read_player(db, user_id)
+                reads.append(user_id)
+                if len(reads) == 1:
+                    writer.conn.execute(
+                        "UPDATE players SET fullname='Новое имя', balance=-150 WHERE id=2"
+                    )
+                return result
+
+            with patch.object(db2, "get_player_info", read):
+                roster = _build_roster(test_db, voters)
+                live = service._build_live_roster_text(roster)
+                assert reads == [1, 2]
+                assert '<a href="tg://user?id=2">Вторая</a>' in live
+                assert not test_db.conn.in_transaction
+                final = service._build_final_roster_text(roster, [])
+                assert reads == [1, 2, 1, 2]
+                assert '<a href="tg://user?id=2">Вторая</a> (-150₽)' in final
+        refreshed = _build_roster(test_db, voters)
+        assert refreshed.entries[1].rendered_name == "Новое имя"
+
+    async def test_failed_read_prevents_edit_and_preserves_votes(
+        self, test_db: DB, mock_bot: MagicMock
+    ) -> None:
+        # Первый профиль существует, но второй запрос не выполнен. Даже при
+        # наличии имён в голосах нельзя публиковать частичный список или
+        # помечать его как уже отправленный. Время старого голоса не меняем.
+        service = PollService(test_db)
+        data = PollData(
+            chat_id=-101,
+            poll_msg_id=7,
+            info_msg_id=8,
+            opened_at="2026-04-01T16:00:00Z",
+            yes_voters=[VoterInfo(id=1, name="A"), VoterInfo(id=2, name="B")],
+            last_message_text="Прежний список",
+        )
+        service._poll_data["game"] = data
+        previous = data.model_copy(deep=True)
+        db2.ensure_player(test_db, 1, "first").unwrap()
+        failure = StorageFailure("get_player_info", None, None, "ошибка чтения")
+        with (
+            patch("src.services.poll_service.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(
+                db2,
+                "get_player_info",
+                side_effect=[db2.get_player_info(test_db, 1), Failure(failure)],
+            ),
+            pytest.raises(StateError) as error,
+        ):
+            await service._update_players_list(mock_bot, "game")
+        assert error.value.error == failure
+        assert data == previous
+        assert not test_db.conn.in_transaction
+        mock_bot.edit_message_text.assert_not_called()
+
+    def test_legacy_none_is_not_a_missing_profile(self, test_db: DB) -> None:
+        # Старый API мог вернуть None и при отказе БД. Подставлять имя из
+        # голоса можно только при явном NotFound от нового API.
+        with (
+            patch.object(db2, "get_player_info", return_value=None),
+            pytest.raises(TypeError, match="get_player_info.*DBResult"),
+        ):
+            _build_roster(test_db, [VoterInfo(id=1, name="Имя из голоса")])
+        assert not test_db.conn.in_transaction
+
+    def test_failed_final_read_is_not_a_zero_balance(self, test_db: DB) -> None:
+        # Имя из состава доступно, а свежего остатка уже нет. Это не старый
+        # голос без счёта, поэтому прежний текст с нулём был бы недостоверным.
+        db2.ensure_player(test_db, 1, "first").unwrap()
+        roster = _build_roster(test_db, [VoterInfo(id=1, name="A")])
+        test_db.conn.execute("ALTER TABLE players RENAME TO unavailable")
+        with pytest.raises(StateError) as error:
+            PollService(test_db)._build_final_roster_text(roster, [])
+        assert isinstance(error.value.error, StorageFailure)
+        assert not test_db.conn.in_transaction
+
+    def test_subscription_uses_profile_and_single_game_reads_a_number(
+        self, test_db: DB
+    ) -> None:
+        # Ручное имя и донат не должны попасть в username. Для абонемента
+        # баланс читается с профилем, а для разового списания нужен только int.
+        db2.ensure_player(test_db, 1, "alice", "Алиса").unwrap()
+        db2.rename_player(test_db, 1, "Алиса К.").unwrap()
+        db2.toggle_player_ball_donate(test_db, 1).unwrap()
+        db2.update_player_balance(test_db, 1, -75).unwrap()
+        entry = _build_roster(test_db, [VoterInfo(id=1, name="Старое имя")]).entries[0]
+        service = PollService(test_db)
+        with patch.object(db2, "get_player_balance") as read_balance:
+            player = service._subscription_player(1)
+            read_balance.assert_not_called()
+        assert (player["name"], player["fullname"], player["balance"]) == (
+            "alice",
+            "Алиса К.",
+            -75,
+        )
+        assert service._balance_before_single_game(entry) == -75
+        assert db2.get_player_info(test_db, 1) == Success(player)
+
+    @pytest.mark.parametrize("monthly", [False, True], ids=["regular", "monthly"])
+    @pytest.mark.parametrize(
+        "error",
+        [NotFound("player", 99), StorageFailure("select", None, None, "ошибка чтения")],
+        ids=["missing", "unavailable"],
+    )
+    def test_unconfirmed_account_after_ensure_stops_charge(
+        self, test_db: DB, monthly: bool, error: NotFound | StorageFailure
+    ) -> None:
+        # В отличие от отображения старого голоса, после успешного ensure_player
+        # отсутствие счёта запрещает расчёт. Это не подтверждённый ноль.
+        entry = _build_roster(test_db, [VoterInfo(id=99, name="@new_user")]).entries[0]
+        service = PollService(test_db)
+        operation = "get_player_info" if monthly else "get_player_balance"
+        with (
+            patch.object(db2, operation, return_value=Failure(error)),
+            pytest.raises(StateError, match="99") as raised,
+        ):
+            if monthly:
+                service._subscription_player(99)
+            else:
+                service._balance_before_single_game(entry)
+        assert raised.value.error == error
+        assert db2.get_player_balance(test_db, 99) == Success(0)
+
+
 class TestPollService:
     """Тесты для PollService."""
 
@@ -375,8 +516,8 @@ class TestPollService:
 
     def test_build_regular_poll_spec_uses_current_db_values(self, test_db: DB):
         """Spec обычного опроса должен собираться из актуальных данных шаблона."""
-        ensure_player(test_db, 10, "user10")
-        ensure_player(test_db, 20, "user20")
+        db2.ensure_player(test_db, 10, "user10").unwrap()
+        db2.ensure_player(test_db, 20, "user20").unwrap()
         save_poll_template(
             test_db,
             {
@@ -744,9 +885,9 @@ class TestSendPollSpec:
         self, mock_bot, test_db: DB
     ):
         """open_regular_poll должен брать subs из БД в момент открытия."""
-        ensure_player(test_db, 1, "user1")
-        ensure_player(test_db, 2, "user2")
-        ensure_player(test_db, 3, "user3")
+        db2.ensure_player(test_db, 1, "user1").unwrap()
+        db2.ensure_player(test_db, 2, "user2").unwrap()
+        db2.ensure_player(test_db, 3, "user3").unwrap()
         save_poll_template(
             test_db,
             {
@@ -1042,10 +1183,10 @@ class TestClosePoll:
         )
         reserve_id = MAX_PLAYERS + 1
         booked_id = MAX_PLAYERS + RESERVE_PLAYERS + 1
-        ensure_player(test_db, reserve_id, f"user{reserve_id}")
-        ensure_player(test_db, booked_id, f"user{booked_id}")
-        update_player_balance(test_db, reserve_id, 250)
-        update_player_balance(test_db, booked_id, 400)
+        db2.ensure_player(test_db, reserve_id, f"user{reserve_id}").unwrap()
+        db2.ensure_player(test_db, booked_id, f"user{booked_id}").unwrap()
+        db2.update_player_balance(test_db, reserve_id, 250).unwrap()
+        db2.update_player_balance(test_db, booked_id, 400).unwrap()
 
         service = PollService(test_db)
         poll_id = "test_poll_id"
@@ -1101,9 +1242,7 @@ class TestProcessPaymentDeduction:
             )
         mock_report.assert_not_called()
         # Баланс не должен меняться (игрок мог не быть в БД)
-        data = get_player_balance(test_db, 1)
-        if data:
-            assert data.get("balance", 0) == 0
+        assert db2.get_player_balance(test_db, 1) == Failure(NotFound("player", 1))
 
     async def test_free_poll_skips_deduction(self, mock_bot, test_db: DB):
         """Если cost=0 — списание не выполняется."""
@@ -1122,12 +1261,10 @@ class TestProcessPaymentDeduction:
         ) as mock_report:
             await service._process_payment_deduction(mock_bot, "Бесплатный зал", roster)
         mock_report.assert_not_called()
-        data = get_player_balance(test_db, 2)
-        if data:
-            assert data.get("balance", 0) == 0
+        assert db2.get_player_balance(test_db, 2) == Failure(NotFound("player", 2))
 
-    async def test_deducts_balance_using_dict(self, mock_bot, test_db: DB):
-        """Списывает сумму с игрока; get_player_balance возвращает dict — используется balance."""
+    async def test_deducts_from_integer_balance(self, mock_bot, test_db: DB):
+        """В отчёт попадают числовые остатки до и после разового списания."""
         save_poll_template(
             test_db,
             {
@@ -1136,17 +1273,15 @@ class TestProcessPaymentDeduction:
                 "cost": 150,
             }
         )
-        ensure_player(test_db, 2, "user2")
-        update_player_balance(test_db, 2, 500)
+        db2.ensure_player(test_db, 2, "user2").unwrap()
+        db2.update_player_balance(test_db, 2, 500).unwrap()
         service = PollService(test_db)
         roster = _build_roster(test_db, [VoterInfo(id=2, name="@user2")])
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
         ) as mock_report:
             await service._process_payment_deduction(mock_bot, "Платный зал", roster)
-        data = get_player_balance(test_db, 2)
-        assert data is not None
-        assert data["balance"] == 350
+        assert db2.get_player_balance(test_db, 2) == Success(350)
         mock_report.assert_called_once()
         # _send_admin_report(bot, poll_name, cost, charged_players, subscribed_players)
         _, _, _, charged, _ = mock_report.call_args[0]
@@ -1164,8 +1299,8 @@ class TestProcessPaymentDeduction:
                 "cost": 100,
             }
         )
-        ensure_player(test_db, 10, "sub_user")
-        update_player_balance(test_db, 10, 200)
+        db2.ensure_player(test_db, 10, "sub_user").unwrap()
+        db2.update_player_balance(test_db, 10, 200).unwrap()
         service = PollService(test_db)
         roster = _build_roster(test_db, [VoterInfo(id=10, name="@sub_user")], subs=[10])
         with patch.object(
@@ -1174,32 +1309,30 @@ class TestProcessPaymentDeduction:
             await service._process_payment_deduction(
                 mock_bot, "Зал с подпиской", roster
             )
-        data = get_player_balance(test_db, 10)
-        assert data is not None
-        assert data["balance"] == 200
+        assert db2.get_player_balance(test_db, 10) == Success(200)
         _, _, _, charged, subscribed_names = mock_report.call_args[0]
         assert charged == []
         assert any("@sub_user" in name for name in subscribed_names)
 
-    async def test_handles_none_from_get_player_balance(self, mock_bot, test_db: DB):
-        """Если get_player_balance возвращает None — используется 0, исключения нет."""
+    async def test_new_player_starts_with_confirmed_zero(self, mock_bot, test_db: DB):
+        # У нового игрока после ensure_player настоящий нулевой баланс. Отказ
+        # чтения не должен имитировать этот сценарий и разрешать списание.
         save_poll_template(
             test_db,
             {
-                "name": "Зал для теста None",
+                "name": "Зал нового игрока",
                 "message": "Текст",
                 "cost": 50,
             }
         )
         service = PollService(test_db)
         roster = _build_roster(test_db, [VoterInfo(id=99, name="@new_user")])
-        with patch("src.services.poll_service.get_player_balance", return_value=None):
-            with patch.object(
-                service, "_send_admin_report", new_callable=AsyncMock
-            ) as mock_report:
-                await service._process_payment_deduction(
-                    mock_bot, "Зал для теста None", roster
-                )
+        with patch.object(
+            service, "_send_admin_report", new_callable=AsyncMock
+        ) as mock_report:
+            await service._process_payment_deduction(
+                mock_bot, "Зал нового игрока", roster
+            )
         mock_report.assert_called_once()
         _, _, _, charged, _ = mock_report.call_args[0]
         assert len(charged) == 1
@@ -1217,10 +1350,10 @@ class TestProcessPaymentDeduction:
             }
         )
         booked_id = MAX_PLAYERS + RESERVE_PLAYERS + 100
-        ensure_player(test_db, 1, "user1")
-        ensure_player(test_db, booked_id, f"user{booked_id}")
-        update_player_balance(test_db, 1, 500)
-        update_player_balance(test_db, booked_id, 400)
+        db2.ensure_player(test_db, 1, "user1").unwrap()
+        db2.ensure_player(test_db, booked_id, f"user{booked_id}").unwrap()
+        db2.update_player_balance(test_db, 1, 500).unwrap()
+        db2.update_player_balance(test_db, booked_id, 400).unwrap()
 
         service = PollService(test_db)
         yes_voters = [
@@ -1237,13 +1370,8 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный зал с перебором", roster
             )
 
-        charged_player = get_player_balance(test_db, 1)
-        booked_player = get_player_balance(test_db, booked_id)
-
-        assert charged_player is not None
-        assert booked_player is not None
-        assert charged_player["balance"] == 350
-        assert booked_player["balance"] == 400
+        assert db2.get_player_balance(test_db, 1) == Success(350)
+        assert db2.get_player_balance(test_db, booked_id) == Success(400)
 
         booked_row = next(row for row in finance_rows if row["player_id"] == booked_id)
         assert booked_row["charged_amount"] == 0
@@ -1261,8 +1389,8 @@ class TestProcessPaymentDeduction:
                 "cost": 150,
             }
         )
-        ensure_player(test_db, 200, "guest")
-        update_player_balance(test_db, 200, 500)
+        db2.ensure_player(test_db, 200, "guest").unwrap()
+        db2.update_player_balance(test_db, 200, 500).unwrap()
 
         service = PollService(test_db)
         roster = _build_roster(
@@ -1278,9 +1406,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный гостевой зал", roster
             )
 
-        data = get_player_balance(test_db, 200)
-        assert data is not None
-        assert data["balance"] == 500
+        assert db2.get_player_balance(test_db, 200) == Success(500)
         guest_row = next(row for row in finance_rows if row["player_id"] == 200)
         assert guest_row["is_guest"] is True
         assert guest_row["guest_free_reason"] == "first_games"
@@ -1298,8 +1424,8 @@ class TestProcessPaymentDeduction:
                 "cost": 150,
             }
         )
-        ensure_player(test_db, 201, "guest201")
-        update_player_balance(test_db, 201, 500)
+        db2.ensure_player(test_db, 201, "guest201").unwrap()
+        db2.update_player_balance(test_db, 201, 500).unwrap()
         for game_index in range(4):
             create_game(
                 test_db,
@@ -1347,9 +1473,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный добор", roster
             )
 
-        data = get_player_balance(test_db, 201)
-        assert data is not None
-        assert data["balance"] == 500
+        assert db2.get_player_balance(test_db, 201) == Success(500)
         guest_row = next(row for row in finance_rows if row["player_id"] == 201)
         assert guest_row["guest_free_reason"] == "fill_min_players"
         mock_report.assert_not_called()
@@ -1365,8 +1489,8 @@ class TestProcessPaymentDeduction:
                 "cost": 150,
             }
         )
-        ensure_player(test_db, 202, "guest202")
-        update_player_balance(test_db, 202, 500)
+        db2.ensure_player(test_db, 202, "guest202").unwrap()
+        db2.update_player_balance(test_db, 202, 500).unwrap()
         for game_index in range(4):
             create_game(
                 test_db,
@@ -1417,9 +1541,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный полный зал", roster
             )
 
-        data = get_player_balance(test_db, 202)
-        assert data is not None
-        assert data["balance"] == 350
+        assert db2.get_player_balance(test_db, 202) == Success(350)
         guest_row = next(row for row in finance_rows if row["player_id"] == 202)
         assert guest_row["guest_free_reason"] == "none"
         assert guest_row["charged_amount"] == 150
@@ -1527,8 +1649,8 @@ class TestHtmlEscapingInPollTexts:
         self, mock_bot, test_db: DB
     ):
         """Список игроков должен пересобирать звёзды по актуальным subs, а не по старому тексту."""
-        ensure_player(test_db, 1, "wrong_sub", "Wrong Sub")
-        ensure_player(test_db, 2, "right_sub", "Right Sub")
+        db2.ensure_player(test_db, 1, "wrong_sub", "Wrong Sub").unwrap()
+        db2.ensure_player(test_db, 2, "right_sub", "Right Sub").unwrap()
 
         service = PollService(test_db)
         poll_id = "test_stale_sub_badges"
@@ -1585,8 +1707,8 @@ class TestHtmlEscapingInPollTexts:
         self, mock_bot, test_db: DB
     ):
         """Финальный список должен пересобирать звёзды по актуальному subs."""
-        ensure_player(test_db, 1, "wrong_sub", "Wrong Sub")
-        ensure_player(test_db, 2, "right_sub", "Right Sub")
+        db2.ensure_player(test_db, 1, "wrong_sub", "Wrong Sub").unwrap()
+        db2.ensure_player(test_db, 2, "right_sub", "Right Sub").unwrap()
 
         service = PollService(test_db)
         poll_id = "test_close_poll_stale_sub_badges"
@@ -1660,9 +1782,9 @@ class TestHtmlEscapingInPollTexts:
                 "cost": 150,
             }
         )
-        ensure_player(test_db, 1, "regular_user", "Regular User")
-        ensure_player(test_db, 2, "sub_user", "Sub User")
-        update_player_balance(test_db, 2, 300)
+        db2.ensure_player(test_db, 1, "regular_user", "Regular User").unwrap()
+        db2.ensure_player(test_db, 2, "sub_user", "Sub User").unwrap()
+        db2.update_player_balance(test_db, 2, 300).unwrap()
 
         service = PollService(test_db)
         service._poll_data[poll_name] = PollData(
@@ -1697,12 +1819,8 @@ class TestHtmlEscapingInPollTexts:
             "💰 <b>Стоимость разового посещения:</b> 150₽"
         )
 
-        regular = get_player_balance(test_db, 1)
-        subscriber = get_player_balance(test_db, 2)
-        assert regular is not None
-        assert subscriber is not None
-        assert regular["balance"] == -150
-        assert subscriber["balance"] == 300
+        assert db2.get_player_balance(test_db, 1) == Success(-150)
+        assert db2.get_player_balance(test_db, 2) == Success(300)
 
     async def test_close_poll_escapes_payment_details(self, mock_bot, test_db: DB):
         """Реквизиты в финальном тексте должны экранироваться."""

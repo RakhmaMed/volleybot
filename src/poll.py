@@ -1,15 +1,18 @@
 """Модели и утилиты для работы с опросами."""
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, StrictInt
+from returns.result import Failure, Success
 
+from . import db2
 from .config import MAX_PLAYERS, RESERVE_PLAYERS
 from .db2 import DB
-from .types import MonthlyVotes
+from .services.state import require_state
+from .types import DBResult, MonthlyVotes, NotFound, Player, PlayerId
 from .utils import normalize_telegram_username
-lazy from .db import get_player_info
 
 SUBSCRIPTION_PRIORITY_WINDOW_HOURS = 14
 GUEST_RELEASE_HOUR_MSK = 9
@@ -33,6 +36,7 @@ class PollRosterEntry(BaseModel):
 
     player_id: int = Field(..., description="ID пользователя Telegram")
     rendered_name: str = Field(..., description="Актуальное отображаемое имя")
+    link_by_id: bool = Field(default=False, description="Профиль без Telegram username")
     update_id: int = Field(default=0, description="ID обновления для сортировки")
     voted_at: str = Field(default="", description="Время голоса в UTC ISO-формате")
     is_subscriber: bool = Field(default=False, description="Есть ли абонемент")
@@ -148,21 +152,48 @@ def _strip_voter_status_prefix(name: str) -> str:
     return cleaned or name
 
 
+type RosterProfiles = dict[PlayerId, Player]
+
+
+@db2.read_snapshot
+def read_roster_profiles(
+    db: DB, player_ids: Iterable[PlayerId]
+) -> DBResult[RosterProfiles]:
+    """Читает профили проголосовавших из одного снимка, без посторонних игроков."""
+    profiles: RosterProfiles = {}
+    for player_id in player_ids:
+        match db2.get_player_info(db, player_id):
+            case Success(player):
+                profiles[player_id] = player
+            case Failure(NotFound("player", _)):
+                # Для старого голоса без профиля остаётся имя из опроса.
+                continue
+            case Failure(error):
+                return Failure(error)
+            case _:
+                raise TypeError("get_player_info не вернула DBResult")
+    return Success(profiles)
+
+
+def link_by_id(player: Player | None) -> bool:
+    # Без профиля оставляем простой текст, а не ссылку на неизвестного игрока.
+    return player is not None and normalize_telegram_username(player["name"]) is None
+
+
 def _render_voter_name(
-    db: DB, voter: VoterInfo, is_subscriber: bool
+    player: Player | None, voter: VoterInfo, is_subscriber: bool
 ) -> tuple[str, bool]:
-    """Строит отображаемое имя и признак доната по данным БД."""
-    player = get_player_info(db, voter.id)
+    """Строит имя из актуального профиля и признака подписки в опросе."""
     fallback_name = _strip_voter_status_prefix(voter.name) or "Неизвестный"
 
     username = ""
     display_name = fallback_name
     ball_donate = False
 
-    if player:
-        username = normalize_telegram_username(player.get("name")) or ""
-        fullname = str(player.get("fullname") or "").strip()
-        ball_donate = bool(player.get("ball_donate"))
+    if player is not None:
+        username = normalize_telegram_username(player["name"]) or ""
+        fullname = (player["fullname"] or "").strip()
+        ball_donate = player["ball_donate"]
         if fullname:
             display_name = fullname
         elif username:
@@ -208,6 +239,20 @@ def build_regular_poll_roster(
     db: DB, data: PollData, now: datetime | None = None
 ) -> PollRoster:
     """Собирает единый состав игроков для regular-опроса."""
+    current_dt = now or datetime.now(UTC)
+    profiles = require_state(
+        "Профили участников", read_roster_profiles(db, (v.id for v in data.yes_voters))
+    )
+    return _build_roster(data, profiles, current_dt, MAX_PLAYERS, RESERVE_PLAYERS)
+
+
+def _build_roster(
+    data: PollData,
+    profiles: RosterProfiles,
+    current_dt: datetime,
+    max_players: int,
+    reserve_players: int,
+) -> PollRoster:
     opened_dt = _parse_iso_datetime(data.opened_at)
     priority_deadline = None
     if opened_dt is not None:
@@ -215,7 +260,6 @@ def build_regular_poll_roster(
             hours=SUBSCRIPTION_PRIORITY_WINDOW_HOURS
         )
     guest_release_deadline = _guest_release_deadline(data.opened_at)
-    current_dt = now or datetime.now(UTC)
     if current_dt.tzinfo is None:
         current_dt = current_dt.replace(tzinfo=UTC)
     current_dt = current_dt.astimezone(UTC)
@@ -235,7 +279,8 @@ def build_regular_poll_roster(
             and voted_dt is not None
             and voted_dt <= priority_deadline
         )
-        rendered_name, has_ball_donate = _render_voter_name(db, voter, is_subscriber)
+        player = profiles.get(voter.id)
+        rendered_name, has_ball_donate = _render_voter_name(player, voter, is_subscriber)
         if voter.is_guest:
             rendered_name = f"🙋 {rendered_name}"
         prepared.append(
@@ -243,6 +288,7 @@ def build_regular_poll_roster(
                 PollRosterEntry(
                     player_id=voter.id,
                     rendered_name=rendered_name,
+                    link_by_id=link_by_id(player),
                     update_id=voter.update_id,
                     voted_at=voted_at,
                     is_subscriber=is_subscriber,
@@ -272,9 +318,9 @@ def build_regular_poll_roster(
     entries: list[PollRosterEntry] = []
 
     def bucket_for_index(index: int) -> str:
-        if index <= MAX_PLAYERS:
+        if index <= max_players:
             return "main"
-        if index <= MAX_PLAYERS + RESERVE_PLAYERS:
+        if index <= max_players + reserve_players:
             return "reserve"
         return "booked"
 
@@ -298,7 +344,7 @@ def build_regular_poll_roster(
                     }
                 )
             )
-        guest_start = max(MAX_PLAYERS, len(group_players)) + 1
+        guest_start = max(max_players, len(group_players)) + 1
         for offset, (entry, _) in enumerate(guest_players):
             sort_order = guest_start + offset
             entries.append(
