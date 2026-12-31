@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from aiogram.types import User
 from apscheduler.triggers.cron import CronTrigger
 
-from .types import GameSkips, PollTemplate
+from .types import GameSkips, Player, PollTemplate
 
 # Rate limiting: хранение времени последних запросов
 # Структура: {user_id: [timestamp1, timestamp2, ...]}
@@ -410,28 +410,28 @@ def is_telegram_ip(ip_str: str) -> bool:
         return False
 
 
-def get_player_name(user: User, subs: list[int] | None = None) -> str:
+def get_player_name(
+    user: User, player: Player | None, subs: list[int] | None = None
+) -> str:
     """
-    Получает имя игрока по ID из базы данных, используя fullname если он есть.
+    Форматирует имя игрока из профиля, используя fullname если он есть.
     Если fullname пустой или не найден, возвращает имя из Telegram.
     Возвращает текст с упоминанием @username для открытия профиля (не чата).
 
     Args:
         user: Объект пользователя Telegram
+        player: Профиль из БД, если игрок уже зарегистрирован
         subs: Список ID пользователей с подпиской
 
     Returns:
         Текст с именем игрока и упоминанием @username (кликабельно)
     """
-    from .db import get_player_info
-
     telegram_name: str = (
         f"@{user.username}" if user.username else (user.full_name or "Неизвестный")
     )
     display_name: str = telegram_name
     emojis: str = ""
 
-    player = get_player_info(user.id)
     if player:
         fullname: str | None = player.get("fullname")
         if fullname and fullname.strip():

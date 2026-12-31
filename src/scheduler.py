@@ -1,5 +1,6 @@
 """Планировщик задач для автоматической отправки опросов."""
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -10,15 +11,16 @@ from aiogram import Bot
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from returns.result import Failure, Success
 
 from .db import (
     cleanup_old_backups,
-    clear_paid_poll_subscriptions,
     get_game_skips,
     get_open_game_by_template_id,
     get_open_monthly_game,
     get_poll_templates,
 )
+from .db2 import DB, clear_paid_poll_subscriptions
 from .services import BotStateService, PollService
 from .types import PollTemplate
 from .utils import (
@@ -33,13 +35,13 @@ MONTHLY_MISFIRE_GRACE_SECONDS = 60 * 60
 MONTHLY_RECONCILIATION_JOB_ID = "monthly_subs_reconcile"
 
 
-def _upcoming_game_is_skipped(poll_template_id: int) -> bool:
-    skips = get_game_skips()
+def _upcoming_game_is_skipped(db: DB, poll_template_id: int) -> bool:
+    skips = get_game_skips(db)
     if not skips:
         return False
 
     # Опрос может открываться за несколько дней до игры.
-    for poll in get_poll_templates():
+    for poll in get_poll_templates(db):
         if poll["id"] != poll_template_id:
             continue
         game = next_game_moscow(poll, datetime.now(ZoneInfo("UTC")))
@@ -53,6 +55,7 @@ def create_poll_job(
     poll_service: PollService,
     poll_template_id: int | None = None,
     *,
+    db: DB,
     monthly: bool = False,
     monthly_target_month: str | None = None,
 ) -> Callable[[], Awaitable[None]]:
@@ -63,6 +66,7 @@ def create_poll_job(
         bot: Экземпляр бота
         bot_state_service: Сервис состояния бота
         poll_service: Сервис опросов
+        db: Соединение с БД в потоке event loop
 
     Returns:
         Асинхронная функция-задача для планировщика
@@ -90,7 +94,7 @@ def create_poll_job(
                     "⚠️ poll_template_id не задан для regular poll job, открытие пропущено"
                 )
                 return
-            if _upcoming_game_is_skipped(poll_template_id):
+            if _upcoming_game_is_skipped(db, poll_template_id):
                 return
             new_chat_id = await poll_service.open_regular_poll(
                 bot,
@@ -110,6 +114,7 @@ def create_close_poll_job(
     poll_template_id: int | None = None,
     monthly: bool = False,
     *,
+    db: DB,
     scheduler: AsyncIOScheduler | None = None,
     bot_state_service: BotStateService | None = None,
 ) -> Callable[[], Awaitable[None]]:
@@ -119,6 +124,7 @@ def create_close_poll_job(
     Args:
         bot: Экземпляр бота
         poll_service: Сервис опросов
+        db: Соединение с БД в потоке event loop
 
     Returns:
         Асинхронная функция-задача для планировщика
@@ -126,10 +132,10 @@ def create_close_poll_job(
 
     async def job() -> None:
         game = (
-            get_open_monthly_game()
+            get_open_monthly_game(db)
             if monthly
             else (
-                get_open_game_by_template_id(poll_template_id)
+                get_open_game_by_template_id(db, poll_template_id)
                 if poll_template_id is not None
                 else None
             )
@@ -139,9 +145,9 @@ def create_close_poll_job(
         await poll_service.close_poll(bot, str(game["poll_id"]))
 
         if monthly and scheduler is not None and bot_state_service is not None:
-            if get_open_monthly_game() is None:
+            if get_open_monthly_game(db) is None:
                 reconcile_monthly_subscription_jobs(
-                    scheduler, bot, bot_state_service, poll_service
+                    scheduler, bot, bot_state_service, poll_service, db=db
                 )
             else:
                 logging.warning(
@@ -157,6 +163,8 @@ def create_reminder_job(
     message: str,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    *,
+    db: DB,
 ) -> Callable[[], Awaitable[None]]:
     """
     Создаёт асинхронную задачу для напоминания об окончании голосования.
@@ -166,13 +174,14 @@ def create_reminder_job(
         message: Текст напоминания
         bot_state_service: Сервис состояния бота
         poll_service: Сервис опросов
+        db: Соединение с БД в потоке event loop
 
     Returns:
         Асинхронная функция-задача для планировщика
     """
 
     async def job() -> None:
-        game = get_open_monthly_game()
+        game = get_open_monthly_game(db)
         if game is None:
             return
         chat_id: int = bot_state_service.get_chat_id()
@@ -186,10 +195,12 @@ def reconcile_monthly_subscription_jobs(
     bot: Bot,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    *,
+    db: DB,
 ) -> None:
     """Восстанавливает месячные jobs из актуального состояния БД."""
     _schedule_monthly_subscription_poll(
-        scheduler, bot, bot_state_service, poll_service, get_poll_templates()
+        scheduler, bot, bot_state_service, poll_service, get_poll_templates(db), db=db
     )
 
 
@@ -198,12 +209,14 @@ def _schedule_monthly_reconciliation_job(
     bot: Bot,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    *,
+    db: DB,
 ) -> None:
     """Добавляет ежедневную страховочную сверку месячного расписания."""
 
     async def reconciliation_job() -> None:
         reconcile_monthly_subscription_jobs(
-            scheduler, bot, bot_state_service, poll_service
+            scheduler, bot, bot_state_service, poll_service, db=db
         )
 
     scheduler.add_job(
@@ -220,11 +233,23 @@ def _schedule_monthly_reconciliation_job(
     )
 
 
+async def stop_background_tasks(
+    scheduler: AsyncIOScheduler, poll_service: PollService
+) -> None:
+    if scheduler.running:
+        scheduler.shutdown()
+        # AsyncIOScheduler ставит отмену задач в очередь текущего цикла.
+        await asyncio.sleep(0)
+    await poll_service.stop_updates()
+
+
 def setup_scheduler(
     scheduler: AsyncIOScheduler,
     bot: Bot,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    *,
+    db: DB,
 ) -> None:
     """
     Настройка планировщика задач из базы данных.
@@ -234,28 +259,30 @@ def setup_scheduler(
         bot: Экземпляр бота
         bot_state_service: Сервис состояния бота
         poll_service: Сервис опросов
+        db: Соединение с БД в потоке event loop
     """
-    # Добавляем задачу очистки старых бэкапов
+    # Синхронную очистку файлов APScheduler запускает в другом потоке.
     scheduler.add_job(
         cleanup_old_backups,
+        args=(db.path,),
         trigger=CronTrigger(hour=0, minute=15, timezone="UTC"),
         id="backup_cleanup",
         name="Бэкапы (очистка)",
         replace_existing=True,
     )
     _schedule_monthly_reconciliation_job(
-        scheduler, bot, bot_state_service, poll_service
+        scheduler, bot, bot_state_service, poll_service, db=db
     )
 
     # Загружаем шаблоны опросов из БД
-    poll_templates = get_poll_templates()
+    poll_templates = get_poll_templates(db)
     enabled_poll_templates = [poll for poll in poll_templates if poll["enabled"] == 1]
     disabled_count = len(poll_templates) - len(enabled_poll_templates)
 
     if not poll_templates:
         logging.warning("⚠️ Расписание опросов не найдено в базе данных.")
         _schedule_monthly_subscription_poll(
-            scheduler, bot, bot_state_service, poll_service, []
+            scheduler, bot, bot_state_service, poll_service, [], db=db
         )
         return
 
@@ -265,7 +292,12 @@ def setup_scheduler(
             f"Найдено: {len(poll_templates)}, включено: 0, выключено: {disabled_count}"
         )
         _schedule_monthly_subscription_poll(
-            scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
+            scheduler,
+            bot,
+            bot_state_service,
+            poll_service,
+            enabled_poll_templates,
+            db=db,
         )
         return
 
@@ -276,11 +308,11 @@ def setup_scheduler(
     )
 
     _apply_scheduler_jobs(
-        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
+        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates, db=db
     )
 
     _schedule_monthly_subscription_poll(
-        scheduler, bot, bot_state_service, poll_service, poll_templates
+        scheduler, bot, bot_state_service, poll_service, poll_templates, db=db
     )
 
 
@@ -289,6 +321,8 @@ def refresh_scheduler(
     bot: Bot,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    *,
+    db: DB,
 ) -> None:
     """
     Перезагружает расписание опросов из БД без перезапуска бота.
@@ -310,19 +344,19 @@ def refresh_scheduler(
         logging.debug(f"🗑️ Удалена задача: {job_id}")
 
     _schedule_monthly_reconciliation_job(
-        scheduler, bot, bot_state_service, poll_service
+        scheduler, bot, bot_state_service, poll_service, db=db
     )
 
     # Перезагружаем из БД
-    poll_templates = get_poll_templates()
+    poll_templates = get_poll_templates(db)
     enabled_poll_templates = [poll for poll in poll_templates if poll["enabled"] == 1]
 
     _apply_scheduler_jobs(
-        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
+        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates, db=db
     )
 
     _schedule_monthly_subscription_poll(
-        scheduler, bot, bot_state_service, poll_service, poll_templates
+        scheduler, bot, bot_state_service, poll_service, poll_templates, db=db
     )
 
     logging.info(
@@ -336,6 +370,8 @@ def _apply_scheduler_jobs(
     bot_state_service: BotStateService,
     poll_service: PollService,
     enabled_poll_templates: list[PollTemplate],
+    *,
+    db: DB,
 ) -> None:
     """Добавляет задачи открытия и закрытия для включённых шаблонов."""
     if not enabled_poll_templates:
@@ -375,6 +411,7 @@ def _apply_scheduler_jobs(
             bot,
             bot_state_service,
             poll_service,
+            db=db,
             poll_template_id=poll_template_id,
         )
 
@@ -420,6 +457,7 @@ def _apply_scheduler_jobs(
         close_job: Callable[[], Awaitable[None]] = create_close_poll_job(
             bot,
             poll_service,
+            db=db,
             poll_template_id=poll_template_id,
         )
 
@@ -451,6 +489,8 @@ def _schedule_monthly_subscription_poll(
     bot_state_service: BotStateService,
     poll_service: PollService,
     poll_templates: list[PollTemplate],
+    *,
+    db: DB,
 ) -> None:
     """
     Планирует ежемесячный опрос на абонемент для платных игр.
@@ -459,7 +499,7 @@ def _schedule_monthly_subscription_poll(
     utc_tz = ZoneInfo("UTC")
     now_moscow = datetime.now(tz=moscow_tz)
 
-    open_monthly_game = get_open_monthly_game()
+    open_monthly_game = get_open_monthly_game(db)
     if open_monthly_game is not None:
         opened_at = str(open_monthly_game.get("opened_at") or "")
         opened_moscow = _parse_datetime_to_moscow(opened_at, moscow_tz)
@@ -474,6 +514,7 @@ def _schedule_monthly_subscription_poll(
             bot,
             bot_state_service,
             poll_service,
+            db=db,
             opened_moscow=opened_moscow,
             now_moscow=now_moscow,
             utc_tz=utc_tz,
@@ -485,7 +526,7 @@ def _schedule_monthly_subscription_poll(
         logging.info("ℹ️ Платные опросы не найдены, месячный опрос не запланирован")
         return
 
-    skips = get_game_skips()
+    skips = get_game_skips(db)
 
     def month_bounds(base: datetime) -> tuple[datetime, datetime]:
         # Границы считаем в МСК, потому что правило запуска месячного опроса
@@ -568,8 +609,19 @@ def _schedule_monthly_subscription_poll(
     reminder_job_id = "monthly_subs_reminder"
     close_job_id = "monthly_subs_close"
 
-    def clear_job():
-        return clear_paid_poll_subscriptions()
+    # Даже без await задача должна выполняться в потоке event loop, где открыт SQLite.
+    async def clear_job() -> None:
+        match clear_paid_poll_subscriptions(db):
+            case Success(None):
+                db.logger.info("✅ Подписки для платных опросов очищены")
+            case Failure(error):
+                raise RuntimeError(
+                    f"Ошибка при очистке подписок для платных опросов: {error}"
+                )
+            case unexpected:
+                raise TypeError(
+                    f"Неизвестный результат очистки подписок: {unexpected!r}"
+                )
 
     scheduler.add_job(
         clear_job,
@@ -584,6 +636,7 @@ def _schedule_monthly_subscription_poll(
         bot,
         bot_state_service,
         poll_service,
+        db=db,
         monthly=True,
         monthly_target_month=target_month,
     )
@@ -600,7 +653,7 @@ def _schedule_monthly_subscription_poll(
         "⏰ Напоминание: голосование за абонемент заканчивается сегодня в 22:00 МСК."
     )
     reminder_job = create_reminder_job(
-        bot, reminder_text, bot_state_service, poll_service
+        bot, reminder_text, bot_state_service, poll_service, db=db
     )
     scheduler.add_job(
         reminder_job,
@@ -614,6 +667,7 @@ def _schedule_monthly_subscription_poll(
     close_job = create_close_poll_job(
         bot,
         poll_service,
+        db=db,
         monthly=True,
         scheduler=scheduler,
         bot_state_service=bot_state_service,
@@ -652,6 +706,7 @@ def _schedule_active_monthly_subscription_poll(
     bot_state_service: BotStateService,
     poll_service: PollService,
     *,
+    db: DB,
     opened_moscow: datetime,
     now_moscow: datetime,
     utc_tz: ZoneInfo,
@@ -673,7 +728,7 @@ def _schedule_active_monthly_subscription_poll(
             "⏰ Напоминание: голосование за абонемент заканчивается сегодня в 22:00 МСК."
         )
         reminder_job = create_reminder_job(
-            bot, reminder_text, bot_state_service, poll_service
+            bot, reminder_text, bot_state_service, poll_service, db=db
         )
         scheduler.add_job(
             reminder_job,
@@ -700,6 +755,7 @@ def _schedule_active_monthly_subscription_poll(
     close_job = create_close_poll_job(
         bot,
         poll_service,
+        db=db,
         monthly=True,
         scheduler=scheduler,
         bot_state_service=bot_state_service,

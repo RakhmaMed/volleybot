@@ -61,6 +61,7 @@ show_help() {
     echo -e "  ${GREEN}test${NC} [опции]        Запустить тесты"
     echo -e "  ${GREEN}build${NC}                Собрать Docker образ"
     echo -e "  ${GREEN}deploy${NC}               Собрать и запустить Docker контейнер"
+    echo -e "  ${GREEN}fly-deploy${NC} [конфиг]  Проверить БД и выпустить приложение на Fly.io"
     echo -e "  ${GREEN}logs${NC}                 Показать логи контейнера"
     echo -e "  ${GREEN}start${NC}                Запустить контейнер"
     echo -e "  ${GREEN}stop${NC}                 Остановить контейнер"
@@ -309,6 +310,25 @@ build_image() {
     fi
 }
 
+deploy_fly() {
+    local config="${1:-fly.toml}" remote
+    # У release_command нет тома. Передаём только валидатор из выпускаемой
+    # версии на работающую машину, не копируя БД и не заменяя код бота.
+    remote='
+        tmp=$(mktemp -d /tmp/volleybot.XXXXXXXX)
+        trap "rm -rf -- $tmp" EXIT
+        db="${VOLLEYBOT_DB_PATH:-/app/data/volleybot.db}"
+        case "$db" in /*) ;; *) db="/app/$db" ;; esac
+        cd "$tmp"
+        tar -xf -
+        python -m src.db_admin validate "$db"
+    '
+    set -o pipefail
+    tar -cf - src/__init__.py src/db_admin.py src/db_fund.py src/db_schema.py src/db_schema.sql |
+        flyctl ssh console --config "$config" -C "sh -ec '$remote'"
+    flyctl deploy --remote-only --config "$config"
+}
+
 # Деплой Docker контейнера
 deploy_container() {
     echo -e "${CYAN}========================================${NC}"
@@ -317,7 +337,7 @@ deploy_container() {
     echo ""
 
     # Проверка наличия Docker
-    echo -e "${YELLOW}[1/6] Проверка Docker...${NC}"
+    echo -e "${YELLOW}[1/7] Проверка Docker...${NC}"
     if ! command -v docker &> /dev/null; then
         echo -e "${RED}✗ Docker не найден. Установите Docker.${NC}"
         exit 1
@@ -326,16 +346,26 @@ deploy_container() {
 
     # Проверка доступности Docker daemon
     echo ""
-    echo -e "${YELLOW}[2/6] Проверка Docker daemon...${NC}"
+    echo -e "${YELLOW}[2/7] Проверка Docker daemon...${NC}"
     if ! docker info &> /dev/null; then
         echo -e "${RED}✗ Docker daemon не запущен. Запустите Docker.${NC}"
         exit 1
     fi
     echo -e "${GREEN}✓ Docker daemon запущен${NC}"
 
+    echo ""
+    echo -e "${YELLOW}[3/7] Пересборка образа...${NC}"
+    docker build --network=host -t "$IMAGE_NAME" .
+
+    # Если новый образ не принимает БД, прежний контейнер остаётся работать.
+    echo ""
+    echo -e "${YELLOW}[4/7] Проверка БД...${NC}"
+    docker run --rm --mount "type=bind,src=$PWD/data,dst=/app/data,readonly" \
+        "$IMAGE_NAME" python -m src.db_admin validate /app/data/volleybot.db
+
     # Остановка и удаление старого контейнера
     echo ""
-    echo -e "${YELLOW}[3/6] Остановка контейнера...${NC}"
+    echo -e "${YELLOW}[5/7] Остановка контейнера...${NC}"
     if [ "$(docker ps -aq -f name=$CONTAINER_NAME)" ]; then
         docker stop $CONTAINER_NAME 2>/dev/null || true
         docker rm $CONTAINER_NAME 2>/dev/null || true
@@ -344,22 +374,9 @@ deploy_container() {
         echo -e "${GRAY}  Контейнер не найден, пропускаем${NC}"
     fi
 
-    # Пересборка образа
-    echo ""
-    echo -e "${YELLOW}[4/6] Пересборка образа...${NC}"
-    if docker build --network=host -t $IMAGE_NAME .; then
-        echo -e "${GREEN}✓ Образ успешно собран${NC}"
-    else
-        echo -e "${RED}✗ Ошибка при сборке образа${NC}"
-        exit 1
-    fi
-
     # Запуск контейнера
     echo ""
-    echo -e "${YELLOW}[5/6] Запуск контейнера...${NC}"
-
-    # Создаем директорию для базы данных на хосте, чтобы Docker не создал ее от root
-    mkdir -p "$(pwd)/data"
+    echo -e "${YELLOW}[6/7] Запуск контейнера...${NC}"
 
     # Запуск бота. Порт $PORT (127.0.0.1:8443:8443) ограничивает доступ только локальным хостом.
     # SSL теперь терминируется на Nginx, поэтому сертификаты внутрь контейнера не пробрасываем.
@@ -375,7 +392,7 @@ deploy_container() {
 
     # Показ логов
     echo ""
-    echo -e "${YELLOW}[6/6] Логи контейнера:${NC}"
+    echo -e "${YELLOW}[7/7] Логи контейнера:${NC}"
     echo -e "${GRAY}----------------------------------------${NC}"
     sleep 2
     docker logs --tail 20 $CONTAINER_NAME
@@ -506,6 +523,9 @@ case "${1:-help}" in
         ;;
     deploy)
         deploy_container
+        ;;
+    fly-deploy)
+        deploy_fly "$2"
         ;;
     logs)
         show_logs

@@ -2,119 +2,70 @@
 
 import logging
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-from ..db import BOT_STATE_KEY, load_state, save_state
+from .. import db2
+from ..db2 import BOT_STATE_KEY, DB
+from .state import StateError, invalid_state, require_state
+
+logger = logging.getLogger(__name__)
 
 
 class BotState(BaseModel):
     """Типизированное состояние бота."""
 
-    bot_enabled: bool = Field(default=True, description="Флаг включения бота")
-    chat_id: int = Field(..., description="ID чата для отправки сообщений")
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
-    model_config = {"frozen": False}  # Разрешаем изменение полей
+    bot_enabled: bool
+    chat_id: int
 
 
 class BotStateService:
     """Сервис для управления состоянием бота."""
 
-    def __init__(self, default_chat_id: int) -> None:
-        """
-        Инициализация сервиса состояния бота.
-
-        Args:
-            default_chat_id: ID чата по умолчанию из конфигурации
-        """
-        logging.debug(
-            f"Инициализация BotStateService с default_chat_id={default_chat_id}"
+    def __init__(self, db: DB, default_chat_id: int) -> None:
+        self._db = db
+        # Только отсутствие ключа означает первый запуск. Даже JSON null или
+        # неполная запись не должны включать остановленного администрацией бота.
+        initial = BotState(bot_enabled=True, chat_id=default_chat_id)
+        stored = require_state(
+            BOT_STATE_KEY, db2.load_state(db, BOT_STATE_KEY, default=initial)
         )
-        self._state = BotState(bot_enabled=True, chat_id=default_chat_id)
-        self._restore_state()
-        logging.debug(
-            f"BotStateService инициализирован: enabled={self._state.bot_enabled}, chat_id={self._state.chat_id}"
+        try:
+            self._state = BotState.model_validate(stored)
+        except ValidationError as error:
+            raise StateError(
+                BOT_STATE_KEY, invalid_state(BOT_STATE_KEY, error)
+            ) from None
+
+        # При смене группы конфигурация главнее старого ID, но не флага /stop.
+        if self._state.chat_id != default_chat_id:
+            self.set_chat_id(default_chat_id)
+
+    def _save(self, state: BotState) -> None:
+        require_state(
+            BOT_STATE_KEY, db2.save_state(self._db, BOT_STATE_KEY, state.model_dump())
         )
-
-    def _restore_state(self) -> None:
-        """Восстановить состояние бота из базы данных."""
-        logging.debug("Восстановление состояния бота из БД...")
-        chat_id_from_config: int = self._state.chat_id  # CHAT_ID из .env
-        stored_state = load_state(BOT_STATE_KEY, default={})
-        if isinstance(stored_state, dict):
-            old_enabled = self._state.bot_enabled
-            old_chat_id = self._state.chat_id
-
-            self._state.bot_enabled = bool(
-                stored_state.get("bot_enabled", self._state.bot_enabled)
-            )
-            try:
-                self._state.chat_id = int(
-                    stored_state.get("chat_id", self._state.chat_id)
-                )
-            except (TypeError, ValueError):
-                logging.warning(
-                    f"⚠️ Сохранённый chat_id повреждён, используем значение из настроек: {self._state.chat_id}"
-                )
-
-            # Приоритет .env: если CHAT_ID в конфиге изменился — используем его и сохраняем в БД
-            if self._state.chat_id != chat_id_from_config:
-                logging.info(
-                    f"🔄 CHAT_ID в .env изменился: {self._state.chat_id} → {chat_id_from_config}, используем значение из .env"
-                )
-                self._state.chat_id = chat_id_from_config
-                self.persist_state()
-
-            if (
-                old_enabled != self._state.bot_enabled
-                or old_chat_id != self._state.chat_id
-            ):
-                logging.info(
-                    f"✅ Состояние бота восстановлено: enabled={self._state.bot_enabled}, chat_id={self._state.chat_id}"
-                )
-            else:
-                logging.debug("Состояние бота не изменилось после восстановления")
-        else:
-            logging.debug(
-                "Сохраненное состояние не найдено, используем значения по умолчанию"
-            )
+        self._state = state
 
     def persist_state(self) -> None:
         """Сохранить состояние бота в базу данных."""
-        logging.debug(
-            f"Сохранение состояния бота: enabled={self._state.bot_enabled}, chat_id={self._state.chat_id}"
-        )
-        save_state(BOT_STATE_KEY, self._state.model_dump(mode="json"))
+        self._save(self._state)
 
     def is_enabled(self) -> bool:
-        """Получить состояние включения бота."""
         return self._state.bot_enabled
 
     def set_enabled(self, value: bool) -> None:
-        """
-        Установить состояние включения бота.
-
-        Args:
-            value: Новое значение флага включения
-        """
         old_value = self._state.bot_enabled
-        self._state.bot_enabled = value
+        self._save(BotState(bot_enabled=value, chat_id=self._state.chat_id))
         if old_value != value:
-            logging.info(f"🔄 Состояние бота изменено: enabled={value}")
-        self.persist_state()
+            logger.info("Состояние бота изменено: enabled=%s", value)
 
     def get_chat_id(self) -> int:
-        """Получить ID текущего чата."""
         return self._state.chat_id
 
     def set_chat_id(self, value: int) -> None:
-        """
-        Установить ID текущего чата.
-
-        Args:
-            value: Новый ID чата
-        """
         old_value = self._state.chat_id
-        self._state.chat_id = value
+        self._save(BotState(bot_enabled=self._state.bot_enabled, chat_id=value))
         if old_value != value:
-            logging.info(f"🔄 Chat ID изменен: {old_value} → {value}")
-        self.persist_state()
+            logger.info("Chat ID изменен: %s -> %s", old_value, value)

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from returns.result import Success
 
-from src import bot, db, db2, db_admin
+from src import db2, db_admin
 from src.db_schema import (
     SCHEMA_VERSION,
     create_database,
@@ -16,32 +16,18 @@ from src.db_schema import (
     prepare_database,
     validate_database,
 )
+from src.types import StorageFailure
 
 
-@pytest.mark.parametrize("mode", ["polling", "webhook"])
-async def test_missing_volume_stops_startup_before_telegram(
-    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_missing_file_not_recreated_after_startup(
+    test_db: db2.DB, temp_db: Path
 ) -> None:
-    # Если том не смонтирован, нельзя создавать даже родительский каталог:
-    # в нём бот мог бы начать вести вторую, пустую историю платежей.
-    missing = tmp_path / "missing-volume" / "volleybot.db"
-    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(missing))
-    with patch("src.bot.Bot") as telegram:
-        with pytest.raises(sqlite3.OperationalError, match="missing-volume"):
-            if mode == "polling":
-                await bot.run_polling()
-            else:
-                bot.run_webhook()
-        telegram.assert_not_called()
-    assert not missing.parent.exists()
-
-
-def test_missing_file_not_recreated_after_startup(temp_db: Path) -> None:
-    db.init_db()
     temp_db.unlink()
     # Пропажа файла между запросами опасна и после удачной проверки на старте.
-    with pytest.raises(sqlite3.OperationalError):
-        db.add_game_skip("2025-01-17")
+    error = db2.insert_player(test_db, 42).failure()
+    assert isinstance(error, StorageFailure)
+    assert error.sqlite_code == sqlite3.SQLITE_READONLY_DBMOVED
+    assert not test_db.conn.in_transaction
     with pytest.raises(sqlite3.OperationalError):
         db2.DB(str(temp_db))
     with pytest.raises(sqlite3.OperationalError):
@@ -102,31 +88,25 @@ def test_create_refuses_orphaned_wal(tmp_path: Path) -> None:
     assert wal.read_bytes() == b"old journal"
 
 
-def test_handlers_do_not_repair_a_changed_schema(temp_db: Path) -> None:
-    db.init_db()
-    db.update_fund_balance(250)
-    with db._connect() as conn:
-        conn.execute("DROP TABLE game_skips")
+def test_queries_do_not_repair_a_changed_schema(test_db: db2.DB, temp_db: Path) -> None:
+    assert db2.update_fund_balance(test_db, 250) == Success(None)
+    test_db.conn.execute("DROP TABLE monthly_poll_votes")
     before = temp_db.read_bytes()
     # Даже рабочая операция с другой таблицей не должна запускать DDL.
-    with patch("src.db.init_db", side_effect=AssertionError("Повторный init_db")):
-        assert db.get_fund_balance() == 250
-        with pytest.raises(sqlite3.OperationalError, match="game_skips"):
-            db.get_game_skips()
-    with pytest.raises(sqlite3.DatabaseError, match="game_skips"):
+    # Пропажа таблицы голосов не означает, что в опросе никто не голосовал.
+    with patch("sqlite3.connect", side_effect=AssertionError("Повторное открытие БД")):
+        assert db2.get_fund_balance(test_db) == Success(250)
+        error = db2.load_monthly_votes(test_db, "poll").failure()
+        assert isinstance(error, StorageFailure)
+        assert "monthly_poll_votes" in error.detail
+    with pytest.raises(sqlite3.DatabaseError, match="monthly_poll_votes"):
         validate_database(temp_db)
     assert temp_db.read_bytes() == before
 
 
-def test_old_database_requires_explicit_preparation(
-    baseline_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(baseline_db))
+def test_old_database_requires_explicit_preparation(baseline_db: Path) -> None:
     before = baseline_db.read_bytes()
-    # Ни рабочий API, ни конструктор DB2 больше не повышают или понижают
-    # user_version просто потому, что им передали файл другой версии.
-    with pytest.raises(sqlite3.DatabaseError, match="user_version"):
-        db.init_db()
+    # Ни конструктор, ни валидатор не должны менять старую схему.
     with pytest.raises(sqlite3.DatabaseError, match="user_version"):
         db2.DB(str(baseline_db))
     with pytest.raises(sqlite3.DatabaseError, match="user_version"):
@@ -166,7 +146,7 @@ def test_prepare_keeps_source_and_copies_only_game_data(
             "INSERT INTO poll_templates(name, message) VALUES ('Новый', 'Игра') RETURNING id"
         ).fetchone() == (51,)
 
-    # Оба API читают одну и ту же подготовленную БД, а не пересоздают её.
+    # Открытие подготовленной БД не должно обнулять балансы.
     with closing(db2.DB(str(ready))) as typed:
         assert db2.get_player_balance(typed, 1001) == Success(-300)
         assert db2.get_fund_balance(typed) == Success(2500)

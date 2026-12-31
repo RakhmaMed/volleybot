@@ -44,6 +44,9 @@ def test_optional_search_and_required_game(test_db: db2.DB) -> None:
     game = db2.get_game(test_db, "0012").unwrap()
     assert game["poll_id"] == "0012"
     assert db2.get_open_monthly_game(test_db) == Success(game)
+    # Без снимка целевого месяца нельзя считать абонемент февральским
+    # только потому, что голосование открыли в феврале.
+    assert db2.get_monthly_game_by_target_month(test_db, "2026-02") == Success(None)
     assert db2.get_game(test_db, "12") == Failure(NotFound("game", "12"))
 
     # В нетипизированном JSON может прийти число вместо строки. Это ошибка
@@ -60,6 +63,20 @@ def test_optional_search_and_required_game(test_db: db2.DB) -> None:
     assert db2.get_open_games(test_db) == Success([game])
 
 
+def test_game_search_rejects_invalid_dates_and_hall_ids(test_db: db2.DB) -> None:
+    # Формально пустой результат по неверному ключу позволил бы открыть
+    # повторный опрос или отменить игру без учёта уже сделанных списаний.
+    for result, field in (
+        (db2.get_regular_games_for_date(test_db, "2026-02-29"), "game_date"),
+        (db2.get_regular_games_for_date(test_db, "20260201"), "game_date"),
+        (db2.get_regular_games_for_date(test_db, "2026-02-01", True), "hall_id"),
+        (db2.get_monthly_game_by_target_month(test_db, "2026-2"), "target_month"),
+        (db2.get_monthly_game_by_target_month(test_db, "2026-13"), "target_month"),
+    ):
+        error = result.failure()
+        assert isinstance(error, InvalidData) and error.field == field
+
+
 def test_storage_failure_is_not_an_empty_search(test_db: db2.DB) -> None:
     # Иначе после ошибки запроса бот мог бы открыть второй месячный опрос.
     test_db.conn.execute("ALTER TABLE games RENAME TO unavailable_games")
@@ -68,6 +85,12 @@ def test_storage_failure_is_not_an_empty_search(test_db: db2.DB) -> None:
     assert error.operation == "get_open_monthly_game"
     assert error.sqlite_name == "SQLITE_ERROR"
     assert isinstance(db2.get_game(test_db, "12").failure(), StorageFailure)
+    regular = db2.get_regular_games_for_date(test_db, "2026-02-01").failure()
+    assert isinstance(regular, StorageFailure)
+    assert regular.operation == "get_regular_games_for_date"
+    monthly = db2.get_monthly_game_by_target_month(test_db, "2026-02").failure()
+    assert isinstance(monthly, StorageFailure)
+    assert monthly.operation == "get_monthly_game_by_target_month"
 
 
 @pytest.mark.parametrize(

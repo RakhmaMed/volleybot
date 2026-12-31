@@ -211,7 +211,7 @@ function Deploy-Container {
     Write-Host ""
 
     # Проверка наличия Docker
-    Write-Host "[1/6] Проверка Docker..." -ForegroundColor Yellow
+    Write-Host "[1/7] Проверка Docker..." -ForegroundColor Yellow
     try {
         docker --version | Out-Null
         Write-Host "✓ Docker найден" -ForegroundColor Green
@@ -222,7 +222,7 @@ function Deploy-Container {
 
     # Проверка доступности Docker daemon
     Write-Host ""
-    Write-Host "[2/6] Проверка Docker daemon..." -ForegroundColor Yellow
+    Write-Host "[2/7] Проверка Docker daemon..." -ForegroundColor Yellow
     try {
         docker info | Out-Null
         Write-Host "✓ Docker daemon запущен" -ForegroundColor Green
@@ -231,9 +231,27 @@ function Deploy-Container {
         exit 1
     }
 
+    Write-Host ""
+    Write-Host "[3/7] Пересборка образа..." -ForegroundColor Yellow
+    docker build -t $IMAGE_NAME .
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "✗ Ошибка при сборке образа" -ForegroundColor Red
+        exit 1
+    }
+
+    # При ошибке нового валидатора не останавливаем работающего бота.
+    Write-Host ""
+    Write-Host "[4/7] Проверка БД..." -ForegroundColor Yellow
+    $dataPath = Join-Path $PSScriptRoot "data"
+    docker run --rm --mount "type=bind,src=$dataPath,dst=/app/data,readonly" `
+        $IMAGE_NAME python -m src.db_admin validate /app/data/volleybot.db
+    if ($LASTEXITCODE -ne 0) {
+        exit 1
+    }
+
     # Остановка и удаление старого контейнера
     Write-Host ""
-    Write-Host "[3/6] Остановка контейнера..." -ForegroundColor Yellow
+    Write-Host "[5/7] Остановка контейнера..." -ForegroundColor Yellow
     $containerExists = docker ps -a --filter "name=$CONTAINER_NAME" --format "{{.Names}}"
     if ($containerExists) {
         docker stop $CONTAINER_NAME 2>$null
@@ -243,26 +261,9 @@ function Deploy-Container {
         Write-Host "  Контейнер не найден, пропускаем" -ForegroundColor Gray
     }
 
-    # Пересборка образа
-    Write-Host ""
-    Write-Host "[4/6] Пересборка образа..." -ForegroundColor Yellow
-    docker build -t $IMAGE_NAME .
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "✓ Образ успешно собран" -ForegroundColor Green
-    } else {
-        Write-Host "✗ Ошибка при сборке образа" -ForegroundColor Red
-        exit 1
-    }
-
     # Запуск контейнера
     Write-Host ""
-    Write-Host "[5/6] Запуск контейнера..." -ForegroundColor Yellow
-
-    # Создаем директорию для базы данных на хосте, если она не существует
-    $dataPath = Join-Path $PSScriptRoot "data"
-    if (-not (Test-Path $dataPath)) {
-        New-Item -Path $dataPath -ItemType Directory | Out-Null
-    }
+    Write-Host "[6/7] Запуск контейнера..." -ForegroundColor Yellow
 
     # Запуск бота. Порт $PORT (127.0.0.1:8443:8443) ограничивает доступ только локальным хостом.
     # SSL теперь терминируется на Nginx, поэтому сертификаты внутрь контейнера не пробрасываем.
@@ -285,7 +286,7 @@ function Deploy-Container {
 
     # Показ логов
     Write-Host ""
-    Write-Host "[6/6] Логи контейнера:" -ForegroundColor Yellow
+    Write-Host "[7/7] Логи контейнера:" -ForegroundColor Yellow
     Write-Host "----------------------------------------" -ForegroundColor Gray
     Start-Sleep -Seconds 2
     docker logs --tail 20 $CONTAINER_NAME

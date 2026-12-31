@@ -16,10 +16,13 @@ import asyncio
 import logging
 import os
 import tempfile
+from contextlib import closing
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+
+from src.db2 import DB
 
 # Настройка логирования
 logging.basicConfig(
@@ -30,7 +33,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _seed_test_data() -> None:
+def _seed_test_data(db: DB) -> None:
     """Заполняет тестовую БД начальными данными."""
     from src.db import (
         ensure_player,
@@ -48,17 +51,17 @@ def _seed_test_data() -> None:
         (5013132836, "TwinkleDev55", "Рахма")
     ]
     for pid, name, fullname in test_players:
-        ensure_player(user_id=pid, name=name, fullname=fullname)
+        ensure_player(db, user_id=pid, name=name, fullname=fullname)
     logger.info(f"✅ Создано {len(test_players)} тестовых игроков")
 
     # Устанавливаем тестовые балансы
-    update_player_balance(1001, -300)   # Алиса должна 300₽
-    update_player_balance(1002, -150)   # Борис должен 150₽
+    update_player_balance(db, 1001, -300)   # Алиса должна 300₽
+    update_player_balance(db, 1002, -150)   # Борис должен 150₽
     # Карина — баланс 0
     logger.info("   💰 Алиса: -300₽, Борис: -150₽, Карина: 0₽")
 
     # ── Опросы ───────────────────────────────────────────────────────────
-    save_poll_template({
+    save_poll_template(db, {
         "name": "Понедельник",
         "place": "Зал №1 (тест)",
         "message": "🧪 Понедельник — тестовый опрос",
@@ -72,7 +75,7 @@ def _seed_test_data() -> None:
         "cost_per_game": 1500,
         "subs": [1001, 1003],
     })
-    save_poll_template({
+    save_poll_template(db, {
         "name": "Среда",
         "place": "Школа (бесплатно)",
         "message": "🧪 Среда — бесплатный зал",
@@ -86,7 +89,7 @@ def _seed_test_data() -> None:
         "cost_per_game": 0,
         "subs": [],
     })
-    save_poll_template({
+    save_poll_template(db, {
         "name": "Пятница",
         "place": "Зал №2 (тест)",
         "message": "🧪 Пятница — тестовый опрос",
@@ -106,12 +109,12 @@ def _seed_test_data() -> None:
     )
 
     # ── Касса ────────────────────────────────────────────────────────────
-    update_fund_balance(2500)
+    update_fund_balance(db, 2500)
     logger.info("   🏦 Касса: 2500₽")
 
     # ── Отладочная сводка по шаблонам ───────────────────────────────────
     logger.info("   🧾 Шаблоны опросов в тестовой БД:")
-    for template in get_poll_templates():
+    for template in get_poll_templates(db):
         logger.info(
             "      id=%s | %s | cost=%s₽ | cost_per_game=%s₽ | monthly≈%s₽ | subs=%s",
             template["id"],
@@ -131,25 +134,27 @@ async def main():
         logger.info("Создайте .env файл с необходимыми настройками (см. .env.example)")
         return
 
+    from src.db_schema import create_database
+
     # Отдельный каталог изолирует и файл, и создаваемые рядом бэкапы.
-    temp_dir = tempfile.TemporaryDirectory(prefix="test_volleybot_")
-    temp_db_path = os.path.join(temp_dir.name, "volleybot.db")
+    with tempfile.TemporaryDirectory(prefix="test_volleybot_") as temp_dir:
+        temp_db_path = os.path.join(temp_dir, "volleybot.db")
+        logger.info("🧪 Тестовый режим")
+        logger.info(f"📁 Временная БД: {temp_db_path}")
+        logger.info("⚠️  Все изменения будут утеряны после завершения (БД удалится автоматически)")
+        create_database(temp_db_path)
+        with closing(DB(temp_db_path)) as db:
+            await _run_bot(db)
+    logger.info(f"🗑️  Временная БД удалена: {temp_db_path}")
 
-    logger.info("🧪 Тестовый режим")
-    logger.info(f"📁 Временная БД: {temp_db_path}")
-    logger.info("⚠️  Все изменения будут утеряны после завершения (БД удалится автоматически)")
 
-    original_db_path = os.environ.get("VOLLEYBOT_DB_PATH", "")
-    os.environ["VOLLEYBOT_DB_PATH"] = temp_db_path
-
+async def _run_bot(db: DB) -> None:
     try:
-        # Импортируем модули ПОСЛЕ установки переменной окружения
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
         from src.config import CHAT_ID, TOKEN
-        from src.db_schema import create_database
         from src.handlers import register_handlers, setup_bot_commands
-        from src.scheduler import setup_scheduler
+        from src.scheduler import setup_scheduler, stop_background_tasks
         from src.services import AdminService, BotStateService, PollService
 
         logger.info(f"🔑 Токен бота: {TOKEN[:10]}...")
@@ -157,13 +162,12 @@ async def main():
 
         # Заполняем тестовую БД
         logger.info("🗄️  Инициализация временной БД...")
-        create_database(temp_db_path)
-        _seed_test_data()
+        _seed_test_data(db)
 
         # Инициализация сервисов
         admin_service = AdminService(default_chat_id=CHAT_ID)
-        bot_state_service = BotStateService(default_chat_id=CHAT_ID)
-        poll_service = PollService()
+        bot_state_service = BotStateService(db, default_chat_id=CHAT_ID)
+        poll_service = PollService(db)
 
         # Инициализация бота и диспетчера
         bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -178,7 +182,7 @@ async def main():
         })
 
         # Регистрация обработчиков
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, db)
 
         # Устанавливаем команды бота
         await setup_bot_commands(bot)
@@ -187,7 +191,7 @@ async def main():
         poll_service.load_persisted_state()
 
         # Настраиваем планировщик
-        setup_scheduler(scheduler, bot, bot_state_service, poll_service)
+        setup_scheduler(scheduler, bot, bot_state_service, poll_service, db=db)
         scheduler.start()
         logger.info("⏰ Планировщик запущен")
 
@@ -234,21 +238,16 @@ async def main():
         logger.info("=" * 65)
         logger.info("")
 
-        await dp.start_polling(bot)
+        try:
+            await dp.start_polling(bot)
+        finally:
+            await stop_background_tasks(scheduler, poll_service)
 
     except KeyboardInterrupt:
         logger.info("\n⏹️  Остановка бота...")
     except Exception as e:
         logger.exception(f"❌ Ошибка при запуске бота: {e}")
-    finally:
-        temp_dir.cleanup()
-        logger.info(f"🗑️  Временная БД удалена: {temp_db_path}")
 
-        # Восстанавливаем оригинальный путь к БД
-        if original_db_path:
-            os.environ["VOLLEYBOT_DB_PATH"] = original_db_path
-        elif "VOLLEYBOT_DB_PATH" in os.environ:
-            del os.environ["VOLLEYBOT_DB_PATH"]
 
 
 if __name__ == "__main__":

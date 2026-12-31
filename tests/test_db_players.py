@@ -1,19 +1,18 @@
 import sqlite3
-from unittest.mock import patch
 
 import pytest
 from aiogram.types import User
-from returns.result import Failure
+from returns.result import Failure, Success
 
-from src import db
 from src.db2 import (
     DB,
     ensure_player,
     get_all_players,
     get_player_info,
+    rename_player,
     toggle_player_ball_donate,
 )
-from src.types import NotFound
+from src.types import InvalidData, NotFound, StorageFailure
 from src.utils import get_player_name
 
 
@@ -249,28 +248,23 @@ class TestGetPlayerInfo:
 
 
 class TestRenamePlayer:
-    """Команда /player rename пока работает через src.db, не через фикстуру DB2."""
+    def test_rename_preserves_other_fields_and_survives_ensure_player(
+        self, test_db: DB
+    ) -> None:
+        # Значения отличаются от начальных, чтобы заметить замену строки
+        # вместо обновления профиля и случайный сброс баланса или флагов.
+        ensure_player(test_db, 42, "player42", "Old Name").unwrap()
+        test_db.conn.execute(
+            "UPDATE players SET balance = 300, ball_donate = 1, is_guest = 1, "
+            "updated_at = '2000-01-01 00:00:00' WHERE id = 42"
+        )
 
-    def test_rename_preserves_other_fields_and_survives_ensure_player(self):
-        db.init_db()
-        db.ensure_player(42, "player42", "Old Name")
-        with db._connect() as conn:
-            conn.execute(
-                "UPDATE players SET balance = 300, ball_donate = 1, is_guest = 1, "
-                "updated_at = '2000-01-01 00:00:00' WHERE id = 42"
-            )
-            conn.commit()
-
-        assert db.rename_player(42, "  Иван Петров  ") is True
-        with db._connect() as conn:
-            updated_at = conn.execute(
-                "SELECT updated_at FROM players WHERE id = 42"
-            ).fetchone()[0]
-        assert updated_at != "2000-01-01 00:00:00"
-
-        # Новый голос приносит имя из Telegram, но не должен затереть ручное.
-        db.ensure_player(42, "player42", "Telegram Name")
-        assert db.get_player_info(42) == {
+        assert rename_player(test_db, 42, "  Иван Петров  ") == Success(None)
+        updated_at = test_db.conn.execute(
+            "SELECT updated_at FROM players WHERE id = 42"
+        ).fetchone()[0]
+        assert updated_at is not None and updated_at != "2000-01-01 00:00:00"
+        assert get_player_info(test_db, 42).unwrap() == {
             "id": 42,
             "name": "player42",
             "fullname": "Иван Петров",
@@ -279,31 +273,63 @@ class TestRenamePlayer:
             "balance": 300,
         }
 
+        # При новом голосе Telegram может прислать и другой username, и другое
+        # имя. Обновиться должен только username, ручное имя приоритетнее.
+        ensure_player(test_db, 42, "new_player42", "Telegram Name").unwrap()
+        player = get_player_info(test_db, 42).unwrap()
+        assert player["name"] == "new_player42"
+        assert player["fullname"] == "Иван Петров"
+
     @pytest.mark.parametrize("fullname", ["", "  ", "\t\n"])
-    def test_rename_rejects_blank_name(self, fullname):
-        db.init_db()
-        db.ensure_player(42, "player42", "Old Name")
+    def test_rename_rejects_blank_name(self, test_db: DB, fullname: str) -> None:
+        ensure_player(test_db, 42, "player42", "Old Name").unwrap()
 
-        assert db.rename_player(42, fullname) is False
-        assert db.get_player_info(42)["fullname"] == "Old Name"
+        error = rename_player(test_db, 42, fullname).failure()
+        assert isinstance(error, InvalidData) and error.field == "fullname"
+        assert get_player_info(test_db, 42).unwrap()["fullname"] == "Old Name"
 
-    def test_rename_missing_player_does_not_create_one(self):
-        db.init_db()
+    def test_rename_missing_player_does_not_create_one(self, test_db: DB) -> None:
+        assert rename_player(test_db, 99999, "New Name") == Failure(
+            NotFound("player", 99999)
+        )
+        assert get_player_info(test_db, 99999) == Failure(NotFound("player", 99999))
 
-        assert db.rename_player(99999, "New Name") is False
-        assert db.get_player_info(99999) is None
-
-    def test_rename_stores_special_characters_literally(self):
-        db.init_db()
-        db.ensure_player(42, "player42", "Old Name")
+    def test_rename_stores_special_characters_literally(self, test_db: DB) -> None:
+        # Однофамилец с тем же исходным именем не должен измениться. Экранирование
+        # для HTML выполняется при отправке, а не при сохранении имени в SQLite.
+        ensure_player(test_db, 42, "player42", "Old Name").unwrap()
+        ensure_player(test_db, 43, "player43", "Old Name").unwrap()
         fullname = "O'Connor <Иван> & друзья"
 
-        assert db.rename_player(42, fullname) is True
-        assert db.get_player_info(42)["fullname"] == fullname
+        assert rename_player(test_db, 42, fullname) == Success(None)
+        assert get_player_info(test_db, 42).unwrap()["fullname"] == fullname
+        assert get_player_info(test_db, 43).unwrap()["fullname"] == "Old Name"
 
-    def test_rename_returns_false_on_database_error(self):
-        with patch("src.db._connect", side_effect=sqlite3.OperationalError("failed")):
-            assert db.rename_player(42, "New Name") is False
+    def test_rename_distinguishes_database_error_from_missing_player(
+        self, test_db: DB
+    ) -> None:
+        test_db.conn.execute("DROP TABLE players")
+        error = rename_player(test_db, 42, "New Name").failure()
+        assert isinstance(error, StorageFailure)
+        assert error.operation == "rename_player"
+        assert error.sqlite_code == sqlite3.SQLITE_ERROR
+
+    def test_rename_rolls_back_when_trigger_fails_after_update(
+        self, test_db: DB
+    ) -> None:
+        # RAISE(FAIL) оставляет уже изменённую строку в транзакции. Без отката
+        # после ошибки администратор получил бы отказ при фактической смене имени.
+        ensure_player(test_db, 42, "player42", "Old Name").unwrap()
+        test_db.conn.executescript("""
+            CREATE TEMP TRIGGER reject_rename AFTER UPDATE OF fullname ON players
+            BEGIN SELECT RAISE(FAIL, 'сбой переименования'); END;
+        """)
+
+        error = rename_player(test_db, 42, "New Name").failure()
+        assert isinstance(error, StorageFailure)
+        assert error.sqlite_code == sqlite3.SQLITE_CONSTRAINT_TRIGGER
+        assert not test_db.conn.in_transaction
+        assert get_player_info(test_db, 42).unwrap()["fullname"] == "Old Name"
 
 
 class TestTogglePlayerBallDonate:
@@ -351,7 +377,7 @@ class TestGetPlayerNameFromDB:
         ensure_player(test_db, user_id=user_id, name="bot_name", fullname="Real Name").unwrap()
 
         user = User(id=user_id, is_bot=False, first_name="TG_Name", username="tg_user")
-        result = get_player_name(user)
+        result = get_player_name(user, get_player_info(test_db, user.id).unwrap())
 
         # Должно использовать fullname из БД ("Real Name") и username из объекта User
         assert "Real Name" in result
@@ -367,7 +393,7 @@ class TestGetPlayerNameFromDB:
         test_db.conn.commit()
 
         user = User(id=user_id, is_bot=False, first_name="Donor", username="donor_user")
-        result = get_player_name(user)
+        result = get_player_name(user, get_player_info(test_db, user.id).unwrap())
 
         assert "🏐" in result
         assert "Donor User" in result
@@ -378,7 +404,9 @@ class TestGetPlayerNameFromDB:
         ensure_player(test_db, user_id=user_id, name="subscribed", fullname="Sub User").unwrap()
 
         user = User(id=user_id, is_bot=False, first_name="Sub", username="sub_user")
-        result = get_player_name(user, subs=[user_id])
+        result = get_player_name(
+            user, get_player_info(test_db, user.id).unwrap(), subs=[user_id]
+        )
 
         assert "⭐" in result
         assert "Sub User" in result

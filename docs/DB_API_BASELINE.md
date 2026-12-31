@@ -188,3 +188,161 @@ TELEGRAM_TOKEN=123456:test CHAT_ID=-101 ADMIN_USER_ID=1002 \
 `run_transaction` завершает только ту транзакцию, которую сам открыл. `Success` приводит к `COMMIT`, `Failure` — к `ROLLBACK`. При исключении, в том числе на `COMMIT`, выполняется откат, если транзакция ещё открыта. Ошибки SQLite преобразуются в `DBError`, остальные исключения передаются вызывающему коду. При отказе на `BEGIN` операция не запускается.
 
 [Тесты DB2](../tests/test_db2_transaction.py) проверяют команды SQLite, согласованность истории и кассы при платеже со второго соединения и откат каждого шага пополнения и оплаты зала. [Тест возврата](../tests/test_game_refunds.py) проверяет откат статусов игр, проводок, балансов и исключения в действующем `src/db.py`.
+
+## Одно соединение после пункта 2.5
+
+В обоих режимах запуска [`_application`](../src/bot.py) открывает готовый файл до создания сервисов и передаёт один `db2.DB` сервисам, обработчикам и планировщику. Путь фиксируется на весь запуск. При остановке бот останавливает планировщик, отменяет отложенные обновления списков, сохраняет состояние и делает копию. Контекст закрывает соединение и при исключении, даже если диспетчер не успел зарегистрировать или вызвать `shutdown`.
+
+- Операции `src/db.py` и `src/db2.py` принимают `db` первым аргументом. Форматы результатов пока различаются. Оба API используют явные границы транзакций: при `autocommit=True` нельзя полагаться на `conn.commit()` или закрытие соединения в конце запроса. Внутри транзакции нет `await`.
+- Задачи с доступом к SQLite выполняются в потоке event loop. `monthly_subs_clear` вызывает `db2.clear_paid_poll_subscriptions` и сообщает планировщику об ошибке при `Failure`. Синхронная `backup_cleanup` получает только путь и работает с файлами. При копировании отдельно открывается только файл назначения.
+
+[Тесты запуска](../tests/test_bot_lifecycle.py) проверяют polling и webhook без сети, смену переменной окружения, сохранение состояния и закрытие при сбоях. [Тесты планировщика](../tests/test_scheduler.py) проверяют поток выполнения SQL через настоящий APScheduler. [Тесты транзакций](../tests/test_db2_transaction.py) проверяют запрет доступа из другого потока и сохранение внешней транзакции при вызовах старого API.
+
+## Перед удалением db.py
+
+На конец 2.5 полный прогон на временных файлах: **549 passed**. Это точка сравнения, а не требование сохранять дубли тестов двух API. [Карта перехода](#карта-перехода) выше относится к исходным веткам. На момент 2.5 у `src/db.py` осталось 49 публичных функций: 39 имеют одноимённые функции в `src/db2.py`, для 10 ещё требуется перенос по [плану 1](PLAN_01_PYTHON.md).
+
+| Пункт | Что есть только в старой реализации | Где проверять поведение |
+|---|---|---|
+| 2.7 | `create_backup`, `cleanup_old_backups` | `tests/test_backups.py`, `tests/test_bot_lifecycle.py` |
+| 2.8 | `rename_player` | `tests/test_db_players.py`, `tests/test_player_rename.py` |
+| 2.9 | `add_game_skip`, `remove_game_skip`, `get_game_skips` | `tests/test_game_skips_db.py`, `tests/test_skip_active_game.py` |
+| 2.10 | `get_regular_games_for_date`, `get_monthly_game_by_target_month` | `tests/test_game_refunds.py`, `tests/test_db_polls.py` |
+| 2.11 | `get_cancellation_charges`, аргумент `subscription_json` у `update_player_and_transaction_atomic` | `tests/test_game_refunds.py`, `tests/test_poll.py` |
+| 2.12 | `refund_closed_games_atomic` | `tests/test_game_refunds.py`, `tests/test_db_baseline.py` |
+
+Для совпадающих имён сверять не только `DBResult`, но и параметры: `record_hall_payment_atomic` принимает `player_id` вместо `payer_id`, `update_player_balance` — `player_id` вместо `user_id`. Для баланса и профиля действуют [контракты 2.3](#контракты-dbresult-после-пункта-23).
+
+## После удаления db.py
+
+**Пункт 2.6.** В рабочем дереве нет `src/db.py` и слоя совместимости. Снимок 2.5 сохранён в локальном `git stash` под именем `VolleyBot 2.5 before removing src/db.py` (`51633b4e`). Он не входит в историю ветки на сервере. Посмотреть исходник без восстановления в рабочем дереве: `git --no-pager show 51633b4e:src/db.py`.
+
+Загрузка `tests/conftest.py` больше не импортирует сервисы, а импорт `AdminService` не загружает состояние бота и опросы. В смешанных тестовых модулях отложенные импорты Python 3.15 позволяют запускать проверки DB2 отдельно. Сценарии, которым всё ещё нужен старый модуль, не отключены.
+
+Проверки контрактов, транзакций, валидации и жизненного цикла файла на временных БД: **86 passed**.
+
+```bash
+.venv/bin/python -m pytest -q -o 'addopts=--strict-markers --tb=short --show-capture=no' \
+  tests/test_db_contracts.py tests/test_db2_transaction.py \
+  tests/test_db_validation.py tests/test_db_lifecycle.py
+```
+
+**Общий прогон на момент 2.6 не проходит.** Обычный pytest останавливается на 11 ошибках сбора. С `--continue-on-collection-errors` результат: 243 passed, 32 failed, 15 errors (11 при сборе и 4 при подготовке тестов). Причина — прямые или косвенные импорты `src.db`:
+
+| Где прерывается проверка | Модули в `tests/` |
+|---|---|
+| Сбор, прямой импорт | `test_backups.py`, `test_game_refunds.py`, `test_game_skips_db.py`, `test_handlers.py`, `test_player_rename.py`, `test_poll.py`, `test_scheduler.py`, `test_skip_active_game.py` |
+| Сбор, импорт через приложение | `test_balance_handlers.py`, `test_bot_lifecycle.py`, `test_calculate_subscription.py` |
+| Выполнение отдельных сценариев | `test_db_baseline.py`, `test_db_messages.py`, `test_db_players.py`, `test_db_polls.py`, `test_fund_and_subscriptions.py`, `test_monthly_votes.py` |
+
+Для сравнения те же тесты на изолированном снимке приложения 2.5 дали **543 passed**. Убраны шесть повторов проверки отката платежей для удалённого API и дублирующая проверка истории переписки. Проверка запрета бэкапа во время записи вынесена в `test_backups.py`. На текущей ветке запуск бота и `test_bot.py` пока заблокирован.
+
+## Резервные копии после пункта 2.7
+
+- `db2.create_backup(db, reason) -> DBResult[Path]` вызывает `db.conn.backup()` в потоке владельца соединения. Открывается только файл назначения. Внутри транзакции возвращается `Failure(InvariantViolation(...))` без фиксации или отката чужой записи.
+- Снимок публикуется в `db.path.parent / "backups"` только после закрытия назначения. Имя содержит время UTC с микросекундами и нормализованную причину. При совпадении имени существующая копия не заменяется. Ошибки файловой системы и SQLite возвращаются как `StorageFailure`; для SQLite сохраняется код ошибки, если он доступен.
+- `db2.cleanup_old_backups(db_path, retention_days=10, now=None) -> DBResult[int]` работает без соединения. Учитывается время изменения обычных файлов `*.sqlite3` непосредственно в `backups/`. На границе срока файл остаётся. Отсутствие каталога даёт `Success(0)`, ошибка чтения или удаления — `Failure`, а не успешный счётчик. Уже удалённые файлы не восстанавливаются при последующей ошибке.
+
+[Тесты хранилища](../tests/test_backups.py) восстанавливают один файл снимка, проверяют его через `validate_database` и повторно открывают через `DB`. Платёж из WAL должен присутствовать, а более поздний платёж — нет. [Инструкция по восстановлению](CONFIGURATION.md#восстановление-из-резервной-копии).
+
+```bash
+.venv/bin/python -m pytest -q -o 'addopts=--strict-markers --tb=short --show-capture=no' \
+  tests/test_backups.py tests/test_db_contracts.py tests/test_db2_transaction.py \
+  tests/test_db_validation.py tests/test_db_lifecycle.py
+```
+
+На момент 2.7 прошли 13 тестов копий и 86 проверок DB2. Общий прогон с `--continue-on-collection-errors`: 256 passed, 32 failed, 15 errors. Все сбои связаны с импортами `src.db`. В списке ошибок сбора вместо `test_backups.py` теперь [test_backup_hooks.py](../tests/test_backup_hooks.py): проверки вызовов из обработчиков и `PollService` отделены от проверок хранилища.
+
+При подключении потребителей в разделе 3 разбирать `Success` и `Failure` явно. В частности, возврат не должен начинаться при ошибке создания копии, а задача APScheduler должна сообщать об ошибке очистки: простой возврат `Failure` планировщик сочтёт успешным выполнением.
+
+## Переименование игрока после пункта 2.8
+
+`db2.rename_player(db, user_id, fullname) -> DBResult[None]` обрезает пробельные символы по краям и обновляет только `fullname` и `updated_at` существующего игрока. При следующем голосовании `ensure_player` может обновить Telegram username, но сохраняет заданное вручную имя.
+
+- `Success(None)` — имя сохранено. Спецсимволы хранятся буквально, экранирование для Telegram выполняется при выводе.
+- `Failure(InvalidData("fullname", ...))` — после обрезки имя пустое.
+- `Failure(NotFound("player", user_id))` — игрока нет. Новая запись не создаётся.
+- При отказе SQLite транзакция откатывается. Ошибка хранилища возвращается как `StorageFailure` с именем операции `rename_player`, а не как отсутствие игрока.
+
+[Тесты DB2](../tests/test_db_players.py) проверяют в том числе откат после сбоя триггера `AFTER UPDATE`. Перенос обработчика `/player rename` и [интеграционных тестов](../tests/test_player_rename.py) остаётся в пункте 3.6.
+
+## Исключения из расписания после пункта 2.9
+
+`GameSkip` — пара `(game_date, hall_id)`: дата по Москве в формате `YYYY-MM-DD` и ID зала либо `None`. Неверная дата или тип ID дают `InvalidData`. При ошибке чтения нельзя считать расписание свободным от исключений.
+
+- `db2.add_game_skip(db, game_date, hall_id=None)` добавляет одну запись. Общая отмена и отмены отдельных залов могут сосуществовать. Повтор той же пары даёт `Failure(AlreadyExists("game_skip", (game_date, hall_id)))`, неизвестный зал — `Failure(NotFound("hall", hall_id))`.
+- `db2.remove_game_skip(db, game_date, hall_id=None)` с ID снимает только отмену конкретного зала, без ID — **все** отмены на дату, даже если общей записи нет. Если ничего не удалено, возвращает `Failure(NotFound("game_skip", (game_date, hall_id)))`. Обе операции записи возвращают `Success(None)` только при изменении данных.
+- `db2.get_game_skips(db) -> DBResult[GameSkips]` возвращает список кортежей по возрастанию даты и ID зала, общая отмена первой в каждой дате. Пустая таблица даёт `Success([])`, ошибка SQLite — `Failure`, повреждённая дата прерывает чтение всего списка.
+
+[11 тестов исключений](../tests/test_game_skips_db.py) прошли, включая подготовку v9 и v10, повторное открытие БД, каскадное удаление и откат после `AFTER INSERT`. Всего в независимом наборе DB2 — 140 passed. Общий прогон с `--continue-on-collection-errors`: 275 passed, 25 failed, 14 errors, из них 10 при сборе. Оставшиеся сбои связаны с импортами `src.db`. Перенос планировщика и команд `/cancel_game` и `/unskip` остаётся в разделе 3.
+
+## Поиск игр после пункта 2.10
+
+- `db2.get_regular_games_for_date(db, game_date, hall_id=None) -> DBResult[list[GameInfo]]` ищет открытые и закрытые обычные игры на дату МСК. Без ID ищет по всем залам. Отменённые игры и месячные опросы не входят в выборку. Нет совпадений — `Success([])`.
+- Сохранённая `game_date` имеет приоритет, даже если шаблон изменили или удалили. Для записей без даты нужен существующий шаблон. По `opened_at` и расписанию `next_game_moscow` определяет ближайшую игру, в том числе через семь московских календарных дней. Вычисленная дата попадает только в результат, не в БД. Повреждённое время открытия старого опроса даёт `InvalidData` с его ID.
+- `db2.get_monthly_game_by_target_month(db, target_month) -> DBResult[GameInfo | None]` возвращает последний по `opened_at` месячный опрос с заданным `target_month_snapshot`, независимо от статуса. Месяц открытия не заменяет отсутствующий снимок. Нет совпадений — `Success(None)`.
+- Неверные даты, месяцы и типы ID зала дают `InvalidData`. Сбой SQLite не означает отсутствие игр: оба запроса возвращают `Failure`.
+
+[Поиск игр](../tests/test_db_polls.py), [контракты ошибок](../tests/test_db_contracts.py) и [эталоны v9/v10](../tests/test_db_baseline.py): 9 целевых проверок прошли. Расширенный независимый набор DB2 с эталонами — 175 passed. Общий прогон с `--continue-on-collection-errors`: 282 passed, 24 failed, 14 errors, из них 10 при сборе. Оставшиеся сбои связаны с импортами `src.db`. В `test_db_polls.py` этот импорт больше не нужен.
+
+## История списаний после пункта 2.11
+
+`db2.update_player_and_transaction_atomic(..., *, subscription_json=None)` сохраняет снимок абонемента в той же проводке, что и списание. Изменение баланса игрока и запись истории фиксируются вместе, касса не меняется. Снимок сохраняется как исходная строка: от порядка залов зависит распределение остатка стоимости комбо. Только `NULL` означает отсутствие разбивки. При записи и чтении проверяются уникальность ключей JSON, ID залов, положительное целое число игр и список исключённых дат. Повреждённый снимок даёт `InvalidData`, а не расчёт по старому описанию.
+
+`db2.get_cancellation_charges(db, poll_id, hall_id, month) -> DBResult[CancellationCharges]` читает два списка на одном снимке SQLite через `@read_snapshot`:
+
+- `ParticipantCharge` по ID игрока — фактически списанная сумма, источник списания и признак подписчика на момент закрытия игры.
+- `SubscriptionDebit` по ID проводки — все покупки абонементов за месяц из описания, включая покупки до начала месяца и игроков вне состава. `paid` — положительная сумма исходного списания. `previous_games` и `returned` — количество и сумма возвратов по этой проводке **только за указанный зал**. `hall_id=None` учитывает только возвраты с `poll_template_id IS NULL`.
+
+[Тесты истории](../tests/test_db_charges.py) проверяют запись возврата между двумя `SELECT` в WAL: его видит лишь следующий запрос. [Тесты транзакций](../tests/test_db2_transaction.py) проверяют откат после изменения баланса и вставки проводки. На [копиях v9/v10](../tests/test_db_baseline.py) проверено списание №11 без разбивки и с разбивкой и возвратом 106 ₽ соответственно.
+
+На момент 2.11 прошли 25 целевых проверок и 193 теста расширенного набора DB2. Общий прогон с `--continue-on-collection-errors`: 300 passed, 24 failed, 14 errors, из них 10 при сборе. Оставшиеся сбои связаны с импортами `src.db`. Применение возвратов остаётся в пункте 2.12, перенос потребителей — в разделе 3.
+
+## Возвраты и приёмка DB API после пункта 2.12
+
+`db2.refund_closed_games_atomic(db, game_date, hall_id, poll_ids, refunds) -> DBResult[None]` применяет готовый расчёт в одной транзакции `BEGIN IMMEDIATE`. `Success(None)` означает, что все выбранные закрытые игры отменены, дата зафиксирована, возвраты записаны, балансы игроков изменены и исключение из расписания установлено. Существующее исключение не препятствует зачислению. Касса и аренда не меняются, в сводке возвраты не считаются пополнениями.
+
+- Проводки возврата связаны с игрой через `refund_poll_id`, для абонемента — также с исходным списанием через `refund_subscription_id`. ID и название зала берутся из игры, даже при отмене сразу во всех залах.
+- `InvalidData` — нет игр в расчёте, возврат не относится к выбранной игре или переданы некорректные данные. Пустой список **возвратов** допустим. `NotFound` — нет игры или подходящего списания абонемента этого игрока за месяц игры.
+- `InvariantViolation` — игра уже отменена, не соответствует условиям отмены или изменилась сумма предыдущих возвратов по списанию за конкретный зал. Расчёт нужно построить заново. Повтор проводки по паре «игра, игрок» даёт `AlreadyExists("refund", (poll_id, player_id))`.
+- Любой отказ откатывает всю операцию. [Тесты возвратов](../tests/test_db_refunds.py) вызывают сбой после смены статуса, вставки проводки, изменения баланса и записи исключения. [Эталоны v9/v10](../tests/test_db_baseline.py) проверяют применение заранее известных сумм независимо от сервиса расчёта: разовые возвраты по 150 ₽, за абонемент — 85 ₽ в v9 и 107 ₽ в v10 при ранее возвращённых 106 ₽.
+
+**Приёмочный набор DB2: 215 passed**, без загрузки `src.handlers`. Повторить на временных базах:
+
+```bash
+.venv/bin/python -m pytest -q -o 'addopts=--strict-markers --tb=short --show-capture=no' \
+  tests/test_db_refunds.py tests/test_db_charges.py tests/test_db_polls.py \
+  tests/test_game_skips_db.py tests/test_db_players.py tests/test_backups.py \
+  tests/test_db_contracts.py tests/test_db2_transaction.py \
+  tests/test_db_validation.py tests/test_db_lifecycle.py \
+  tests/test_db_baseline.py::test_reopen_preserves_money_and_game_history \
+  tests/test_db_baseline.py::test_find_games_by_moscow_date_and_subscription_month \
+  tests/test_db_baseline.py::test_pay_and_restore_have_different_effects_on_fund \
+  tests/test_db_baseline.py::test_subscription_is_added_only_once_to_the_selected_hall \
+  tests/test_db_baseline.py::test_hall_rent_is_charged_once_per_month \
+  tests/test_db_baseline.py::test_cancellation_charges_use_original_debit_and_hall_refunds \
+  tests/test_db_baseline.py::test_refund_applies_once_without_changing_fund_or_rent
+```
+
+Общий прогон с `--continue-on-collection-errors`: 322 passed, 24 failed, 14 errors, из них 10 при сборе. Причина оставшихся сбоев — импорты `src.db`. Проверка DB API не заменяет перенос `game_cancellation` в пункте 3.5 и подтверждения возврата с бэкапом в пункте 3.8.
+
+## Состояние после пункта 3.1
+
+`BotStateService` и методы `PollService.load_persisted_state()` и `persist_state()` используют DB2. Конструктор и методы жизненного цикла прерывают операцию через `StateError`, сохраняя типизированную причину в `error`. Повреждённый JSON или неверные поля (`InvalidData`) отличаются от отказа SQLite (`StorageFailure`).
+
+- Только отсутствие `bot_state` означает первый запуск с включённым ботом и настроенным чатом. В сохранённой записи обязательны логический `bot_enabled` и целочисленный `chat_id`. Новый `CHAT_ID` из конфигурации сохраняется без изменения флага `/stop`. Изменения в памяти вступают в силу после записи.
+- `poll_state`, игры, подписки и месячные голоса читаются в одном снимке SQLite. Для открытой игры используются её снимки и актуальные подписки зала. Порядок обычных голосов сохраняется; пропущенное время голоса берётся из времени открытия. Только успешное чтение пустой таблицы голосов конкретной месячной игры разрешает взять ответы из кэша.
+- Если открытых игр нет, `NotFound("game", poll_id)` позволяет восстановить старый опрос только из `poll_state`. Закрытые и отменённые игры не возвращаются. При ошибке остаются прежние опросы и задачи; сохранение заблокировано до успешного повторного чтения. В БД записываются данные опросов, а не задачи Telegram.
+
+[Проверка тарифов](CONFIGURATION.md#docker-и-flyio) перенесена из уведомлений при запуске в `db_admin validate` перед деплоем. В тестах используются временные файлы, локальный запуск переданного валидатора и подмена `flyctl` и `docker`. Проверка на стенде остаётся в разделе 7.
+
+**92 passed** без загрузки `src.db` и `src.handlers`. Четыре теста закрытия месячного опроса относятся к пункту 3.4 и запускаются в общем наборе:
+
+```bash
+TELEGRAM_TOKEN=123456:test CHAT_ID=-101 ADMIN_USER_ID=1002 \
+  .venv/bin/python -m pytest -q -o 'addopts=--strict-markers --tb=short --show-capture=no' \
+  tests/test_state.py tests/test_db_baseline.py::test_restore_open_polls \
+  tests/test_monthly_votes.py tests/test_deploy.py tests/test_db_validation.py -k 'not test_close'
+```
+
+Приёмочный набор DB2 с проверкой тарифов: **216 passed**. Общий прогон с `--continue-on-collection-errors`: **422 passed, 21 failed, 9 errors**. Оставшиеся сбои связаны с импортами удалённого `src.db`, в том числе в построении состава, закрытии опросов и обработчиках.

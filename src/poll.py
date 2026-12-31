@@ -6,9 +6,10 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, StrictInt
 
 from .config import MAX_PLAYERS, RESERVE_PLAYERS
-from .db import get_player_info
+from .db2 import DB
 from .types import MonthlyVotes
 from .utils import normalize_telegram_username
+lazy from .db import get_player_info
 
 SUBSCRIPTION_PRIORITY_WINDOW_HOURS = 14
 GUEST_RELEASE_HOUR_MSK = 9
@@ -147,9 +148,11 @@ def _strip_voter_status_prefix(name: str) -> str:
     return cleaned or name
 
 
-def _render_voter_name(voter: VoterInfo, is_subscriber: bool) -> tuple[str, bool]:
+def _render_voter_name(
+    db: DB, voter: VoterInfo, is_subscriber: bool
+) -> tuple[str, bool]:
     """Строит отображаемое имя и признак доната по данным БД."""
-    player = get_player_info(voter.id)
+    player = get_player_info(db, voter.id)
     fallback_name = _strip_voter_status_prefix(voter.name) or "Неизвестный"
 
     username = ""
@@ -202,7 +205,7 @@ def _guest_release_deadline(opened_at: str) -> datetime | None:
 
 
 def build_regular_poll_roster(
-    data: PollData, now: datetime | None = None
+    db: DB, data: PollData, now: datetime | None = None
 ) -> PollRoster:
     """Собирает единый состав игроков для regular-опроса."""
     opened_dt = _parse_iso_datetime(data.opened_at)
@@ -232,7 +235,7 @@ def build_regular_poll_roster(
             and voted_dt is not None
             and voted_dt <= priority_deadline
         )
-        rendered_name, has_ball_donate = _render_voter_name(voter, is_subscriber)
+        rendered_name, has_ball_donate = _render_voter_name(db, voter, is_subscriber)
         if voter.is_guest:
             rendered_name = f"🙋 {rendered_name}"
         prepared.append(

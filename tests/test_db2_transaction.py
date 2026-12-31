@@ -2,6 +2,7 @@
 
 import sqlite3
 from asyncio import CancelledError
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -131,8 +132,10 @@ def test_multi_query_reads_use_deferred_snapshots(
     db2.get_single_game_income_stats(test_db, before_month="2026-02").unwrap()
     db2.get_stats_summary(test_db).unwrap()
     db2.get_poll_stats(test_db, 1).unwrap()
+    charges = db2.get_cancellation_charges(test_db, "poll", 1, "2026-02").unwrap()
+    assert charges == ([], [])
     assert db2.get_player_stats(test_db, 1) == Failure(NotFound("player", 1))
-    assert boundaries == ["BEGIN DEFERRED", "COMMIT"] * 5 + [
+    assert boundaries == ["BEGIN DEFERRED", "COMMIT"] * 6 + [
         "BEGIN DEFERRED",
         "ROLLBACK",
     ]
@@ -180,6 +183,37 @@ def test_reads_never_finish_the_callers_transaction(
     conn.execute("ROLLBACK")
     assert db2.get_player_balance(test_db, 1) == Failure(NotFound("player", 1))
     assert get_fund_balance(test_db) == Success(0)
+
+
+def test_shared_connection_rejects_foreign_thread(test_db: DB) -> None:
+    # Намеренно обращаемся не из потока владельца. Отключение check_same_thread
+    # скрыло бы ошибку планировщика и разрешило конкурировать за одну транзакцию.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(get_fund_balance, test_db)
+        error = call.result(timeout=5).failure()
+    assert isinstance(error, StorageFailure)
+    assert error.operation == "get_fund_balance" and "thread" in error.detail
+    assert get_fund_balance(test_db) == Success(0)
+
+
+def test_rejected_nested_write_leaves_the_owners_decision_intact(
+    test_db: DB, boundaries: list[str]
+) -> None:
+    # Владелец видит свою запись даже после отказа вложенной операции.
+    # Он может вернуть другую причину отказа, не потеряв контроль над откатом.
+    def operation() -> DBResult[None]:
+        test_db.conn.execute("INSERT INTO players(id, balance) VALUES (1, 300)")
+        error = db2.update_player_balance(test_db, 1, 100).failure()
+        assert isinstance(error, InvariantViolation)
+        assert db2.get_player_balance(test_db, 1) == Success(300)
+        assert test_db.conn.in_transaction
+        return Failure(NotFound("player", 2))
+
+    result = db2.run_transaction(test_db, operation_name="pay", operation=operation)
+    assert result == Failure(NotFound("player", 2))
+    assert boundaries == ["BEGIN IMMEDIATE", "ROLLBACK"]
+    assert db2.get_player_balance(test_db, 1) == Failure(NotFound("player", 1))
+    assert not test_db.conn.in_transaction
 
 
 def test_nested_write_is_rejected_and_owner_rolls_back_failure(
@@ -280,6 +314,8 @@ def test_commit_error_rolls_back_deferred_foreign_key(
         ("player", "UPDATE ON players"),
         ("player", "UPDATE ON kv_store"),
         ("player", "INSERT ON transactions"),
+        ("subscription", "UPDATE ON players"),
+        ("subscription", "INSERT ON transactions"),
         ("hall", "INSERT ON hall_payments"),
         ("hall", "UPDATE ON kv_store"),
         ("hall", "INSERT ON transactions"),
@@ -303,9 +339,18 @@ def test_payment_rolls_back_every_step(
     """)
     if payment == "player":
         result = db2.update_player_and_fund_balance_atomic(test_db, 1, 300, "Оплата")
+    elif payment == "subscription":
+        # При сбое записи снимка нельзя оставить долг без исходной проводки:
+        # для такого абонемента впоследствии не удастся рассчитать возврат.
+        result = db2.update_player_and_transaction_atomic(
+            test_db,
+            1,
+            -500,
+            "Абонемент: Зал (2026-02)",
+            subscription_json='{"1":{"games":4,"excluded":[]}}',
+        )
     else:
         result = db2.record_hall_payment_atomic(test_db, 1, 1, "2026-02", 600, "Зал")
-
     error = result.failure()
     assert isinstance(error, StorageFailure)
     assert error.sqlite_code == sqlite3.SQLITE_CONSTRAINT_TRIGGER

@@ -160,7 +160,8 @@ type VotersByHallName = dict[str, set[PlayerId]]
 type HallNamesByPlayer = dict[PlayerId, list[str]]
 
 # Дата по Москве в формате YYYY-MM-DD; None отменяет игры во всех залах.
-type GameSkips = list[tuple[str, PollTemplateId | None]]
+type GameSkip = tuple[str, PollTemplateId | None]
+type GameSkips = list[GameSkip]
 
 
 class PollTemplate(TypedDict):
@@ -220,6 +221,9 @@ class CompletedHallForm(TypedDict):
     subs: NotRequired[list[PlayerId]]
 
 
+type ChargeSource = Literal["single_game", "subscription", "none"]
+
+
 class GameParticipant(TypedDict):
     """Финансовый итог участия игрока в закрытой игре."""
 
@@ -230,7 +234,7 @@ class GameParticipant(TypedDict):
     is_guest: NotRequired[bool]
     guest_free_reason: NotRequired[Literal["first_games", "fill_min_players", "none"]]
     charged_amount: NotRequired[int]
-    charge_source: NotRequired[Literal["single_game", "subscription", "none"]]
+    charge_source: NotRequired[ChargeSource]
     balance_before: NotRequired[int | None]
     balance_after: NotRequired[int | None]
 
@@ -268,6 +272,30 @@ class PollCreationSpec:
     cost_per_game_snapshot: int = 0
     target_month_snapshot: str | None = None
     game_date: str | None = None  # Дата игры в Москве (YYYY-MM-DD)
+
+
+class ParticipantCharge(TypedDict):
+    """Фактическое списание и статус участника на момент закрытия игры."""
+
+    player_id: PlayerId
+    charged_amount: int
+    charge_source: ChargeSource
+    is_subscriber: bool
+
+
+class SubscriptionDebit(TypedDict):
+    """Исходная покупка абонемента и возвраты по ней за конкретный зал."""
+
+    id: int
+    player_id: PlayerId
+    paid: int
+    description: str
+    subscription_json: str | None
+    previous_games: int
+    returned: int
+
+
+type CancellationCharges = tuple[list[ParticipantCharge], list[SubscriptionDebit]]
 
 
 @dataclass(frozen=True)

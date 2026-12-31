@@ -1,6 +1,6 @@
 """Тесты для кассы, оплаты залов, /restore и расчёта абонементов."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiogram import Bot, Dispatcher
@@ -27,11 +27,13 @@ from src.db2 import (
     update_fund_balance,
     update_player_balance,
 )
-from src.handlers import register_handlers
-from src.services import AdminService, BotStateService, PollService
-from src.services.poll_service import calculate_subscription
 from src.types import ConstraintKind, ConstraintViolation
 from tests.poll_templates import make_poll_template
+
+# Регистрация команд и расчёты нужны лишь интеграционным сценариям.
+lazy from src.handlers import register_handlers
+lazy from src.services import AdminService, BotStateService, PollService
+lazy from src.services.poll_service import calculate_subscription
 
 # ── DB-level fund tests ─────────────────────────────────────────────────────
 
@@ -278,6 +280,7 @@ class TestPayFundTracking:
         admin_user: User,
         regular_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """/restore не вызывает update_fund_balance."""
         bot = AsyncMock(spec=Bot)
@@ -299,7 +302,7 @@ class TestPayFundTracking:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         reply_message = Message(
@@ -320,10 +323,7 @@ class TestPayFundTracking:
 
         await dp.feed_update(bot, Update(update_id=1, message=message))
 
-        mock_update_balance.assert_called_once()
-        call_args = mock_update_balance.call_args
-        assert call_args[0][0] == regular_user.id
-        assert call_args[0][1] == 150
+        mock_update_balance.assert_called_once_with(test_db, regular_user.id, 150, ANY)
         mock_get_fund.assert_not_called()
 
     @patch("src.handlers.get_fund_balance", return_value=0)
@@ -339,6 +339,7 @@ class TestPayFundTracking:
         admin_user: User,
         regular_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """Ответ /restore содержит 'Касса не изменена'."""
         bot = AsyncMock(spec=Bot)
@@ -360,7 +361,7 @@ class TestPayFundTracking:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         reply_message = Message(
@@ -402,6 +403,7 @@ class TestHallPaymentHandler:
         mock_get_unpaid: MagicMock,
         admin_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """При /pay Оплата зала показываются неоплаченные залы."""
         bot = AsyncMock(spec=Bot)
@@ -427,7 +429,7 @@ class TestHallPaymentHandler:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -457,6 +459,7 @@ class TestHallPaymentHandler:
         mock_get_unpaid: MagicMock,
         admin_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """Если все залы оплачены — сообщение об этом."""
         bot = AsyncMock(spec=Bot)
@@ -471,7 +474,7 @@ class TestHallPaymentHandler:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -496,6 +499,7 @@ class TestHallPaymentHandler:
         mock_get_unpaid: MagicMock,
         admin_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """/pay ОПЛАТА ЗАЛА (в верхнем регистре) тоже работает."""
         bot = AsyncMock(spec=Bot)
@@ -516,7 +520,7 @@ class TestHallPaymentHandler:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -562,7 +566,7 @@ class TestHallPaymentHandler:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -599,6 +603,7 @@ class TestHallPaymentHandler:
         mock_record_payment: MagicMock,
         admin_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """Не-дубликатная ошибка оплаты не должна маскироваться под already paid."""
         bot = AsyncMock(spec=Bot)
@@ -616,7 +621,7 @@ class TestHallPaymentHandler:
                 "Пятница", place="Зал №1", cost_per_game=1500, game_day="fri"
             ),
         ]
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -636,7 +641,9 @@ class TestHallPaymentHandler:
 
         await dp.feed_update(bot, Update(update_id=11, callback_query=callback_query))
 
-        mock_record_payment.assert_called_once()
+        mock_record_payment.assert_called_once_with(
+            test_db, admin_user.id, 1, "2026-04", 6000, "Пятница"
+        )
         method = bot.call_args.args[0]
         assert "Не удалось оплатить зал" in (method.text or "")
 
@@ -656,6 +663,7 @@ class TestBalanceFundDisplay:
         mock_get_fund: MagicMock,
         admin_user: User,
         admin_service: AdminService,
+        test_db: DB,
     ) -> None:
         """Администратор видит баланс кассы в ответе /balance."""
         bot = AsyncMock(spec=Bot)
@@ -670,7 +678,7 @@ class TestBalanceFundDisplay:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(

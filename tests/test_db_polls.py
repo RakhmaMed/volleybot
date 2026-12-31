@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -7,17 +8,18 @@ from returns.pipeline import flow
 from returns.pointfree import bind
 from returns.result import Failure, Success
 
-from src import db
 from src.db2 import (
     DB,
     add_poll_subscription,
     close_game,
     create_game,
+    get_monthly_game_by_target_month,
     get_open_game_by_template_id,
     get_open_monthly_game,
     get_player_stats,
     get_poll_stats,
     get_poll_templates,
+    get_regular_games_for_date,
     get_single_game_income_stats,
     get_stats_summary,
     insert_player,
@@ -30,6 +32,7 @@ from src.types import (
     AlreadyExists,
     DBResult,
     GameParticipant,
+    InvalidData,
     NotFound,
     PollTemplate,
     PollTemplateInput,
@@ -150,26 +153,24 @@ class TestDBPolls:
         assert row["final_message_id"] == 12
 
     def test_prepare_adds_guest_columns_from_previous_schema(
-        self, temp_db: Path, monkeypatch: pytest.MonkeyPatch
+        self, test_db: DB, temp_db: Path
     ) -> None:
         """Старый игрок без гостевого флага остаётся обычным при явном переносе."""
-        db.ensure_player(42)
-        with db._connect() as conn:
-            conn.execute("ALTER TABLE game_participants DROP COLUMN guest_free_reason")
-            conn.execute("ALTER TABLE game_participants DROP COLUMN is_guest")
-            conn.execute("ALTER TABLE players DROP COLUMN is_guest")
-            conn.execute("PRAGMA user_version = 8")
-            conn.execute("PRAGMA application_id = 0")
-            conn.commit()
+        assert insert_player(test_db, 42) == Success(None)
+        test_db.conn.execute(
+            "ALTER TABLE game_participants DROP COLUMN guest_free_reason"
+        )
+        test_db.conn.execute("ALTER TABLE game_participants DROP COLUMN is_guest")
+        test_db.conn.execute("ALTER TABLE players DROP COLUMN is_guest")
+        test_db.conn.execute("PRAGMA user_version = 8")
+        test_db.conn.execute("PRAGMA application_id = 0")
 
         with pytest.raises(sqlite3.DatabaseError, match="user_version=8"):
-            db.init_db()
+            DB(test_db.path)
         prepared = temp_db.with_name("prepared.db")
         prepare_database(temp_db, prepared)
-        monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(prepared))
-        db.init_db()
-
-        with db._connect() as conn:
+        with closing(DB(prepared)) as ready:
+            conn = ready.conn
             player_columns = {row[1] for row in conn.execute("PRAGMA table_info(players)")}
             participant_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(game_participants)")
@@ -177,7 +178,7 @@ class TestDBPolls:
             assert "is_guest" in player_columns
             assert {"is_guest", "guest_free_reason"} <= participant_columns
             assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-            assert conn.execute("SELECT is_guest FROM players WHERE id = 42").fetchone() == (0,)
+            assert conn.execute("SELECT is_guest FROM players WHERE id = 42").fetchone()[0] == 0
 
     def test_save_game_participants_persists_guest_fields(self, test_db: DB) -> None:
         save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
@@ -220,28 +221,150 @@ class TestDBPolls:
         ).fetchone()
         assert tuple(row) == (1, "first_games")
 
-    def test_get_monthly_game_by_target_month_finds_closed_game(self) -> None:
-        """Закрытый опрос блокирует повтор за целевой месяц, а не за месяц открытия."""
-        db.init_db()
-        assert db.create_game(
-            poll_id="monthly-september",
-            kind="monthly_subscription",
+    def test_regular_games_use_saved_date_and_filter_by_hall(self, test_db: DB) -> None:
+        first = save_poll_template(
+            test_db, {"name": "Зал 1", "message": "Игра"}
+        ).unwrap()
+        second = save_poll_template(
+            test_db, {"name": "Зал 2", "message": "Игра"}
+        ).unwrap()
+        day = "2025-02-08"
+        # Дата сохранена больше чем за неделю до игры. Ограничение по времени
+        # открытия относится только к старым записям без даты, иначе потеряем
+        # и активный опрос, и закрытую игру, за которую ещё возможен возврат.
+        for poll_id, kind, status, hall in (
+            ("001", "regular", "open", first),
+            ("002", "regular", "closed", second),
+            ("cancelled", "regular", "cancelled", first),
+            ("monthly", "monthly_subscription", "open", None),
+        ):
+            create_game(
+                test_db,
+                poll_id=poll_id,
+                kind=kind,
+                status=status,
+                poll_template_id=hall,
+                poll_name_snapshot=poll_id,
+                question_snapshot="Игра?",
+                chat_id=1,
+                poll_message_id=10,
+                opened_at="2025-01-20T09:00:00+00:00",
+                game_date=day,
+            ).unwrap()
+
+        games = get_regular_games_for_date(test_db, day).unwrap()
+        assert sorted((g["poll_id"], g["status"]) for g in games) == [
+            ("001", "open"),
+            ("002", "closed"),
+        ]
+        selected = get_regular_games_for_date(test_db, day, second).unwrap()
+        assert [g["poll_id"] for g in selected] == ["002"]
+        assert get_regular_games_for_date(test_db, day, 0) == Success([])
+        assert get_regular_games_for_date(test_db, "2025-02-09") == Success([])
+
+        # После удаления зала связь обнуляется, но известная дата остаётся
+        # в истории. Внутреннее соединение с шаблонами потеряло бы эту игру.
+        test_db.conn.execute("DELETE FROM poll_templates WHERE id = ?", (second,))
+        games = get_regular_games_for_date(test_db, day).unwrap()
+        assert {g["poll_id"]: g["poll_template_id"] for g in games} == {
+            "001": first,
+            "002": None,
+        }
+
+    def test_legacy_game_uses_next_start_in_moscow_even_a_week_later(
+        self, test_db: DB
+    ) -> None:
+        hall = save_poll_template(
+            test_db,
+            {
+                "name": "Ночной зал",
+                "message": "Игра",
+                "game_day": "fri",
+                "game_hour_utc": 21,
+                "game_minute_utc": 15,
+            },
+        ).unwrap()
+        # Пятница 21:15 UTC в Москве уже суббота 00:15. Первый опрос
+        # открыт за минуту до игры 1 февраля, второй на минуту позже старта.
+        # Его нужно найти 8 февраля, ровно через семь московских дат.
+        for poll_id, opened_at in (
+            ("before", "2025-01-31T21:14:00+00:00"),
+            ("after", "2025-01-31T21:16:00+00:00"),
+        ):
+            create_game(
+                test_db,
+                poll_id=poll_id,
+                kind="regular",
+                status="open",
+                poll_template_id=hall,
+                poll_name_snapshot="Ночной зал",
+                question_snapshot="Игра?",
+                chat_id=1,
+                poll_message_id=10,
+                opened_at=opened_at,
+            ).unwrap()
+
+        assert get_regular_games_for_date(test_db, "2025-01-31") == Success([])
+        for day, expected in (("2025-02-01", "before"), ("2025-02-08", "after")):
+            games = get_regular_games_for_date(test_db, day, hall).unwrap()
+            assert [(g["poll_id"], g["game_date"]) for g in games] == [(expected, day)]
+
+        # Без шаблона и сохранённой даты нельзя считать днём игры день открытия.
+        test_db.conn.execute("DELETE FROM poll_templates WHERE id = ?", (hall,))
+        assert get_regular_games_for_date(test_db, "2025-02-01") == Success([])
+
+    def test_broken_legacy_opening_time_is_not_an_empty_search(
+        self, test_db: DB
+    ) -> None:
+        # date() в SQLite возвращает NULL для повреждённого времени. Молча
+        # исключив такую игру, бот мог бы пропустить возврат за закрытый опрос.
+        hall = save_poll_template(test_db, {"name": "Зал", "message": "Игра"}).unwrap()
+        create_game(
+            test_db,
+            poll_id="broken-time",
+            kind="regular",
             status="closed",
-            poll_template_id=None,
-            poll_name_snapshot="monthly_subscription",
-            question_snapshot="Абонемент?",
+            poll_template_id=hall,
+            poll_name_snapshot="Зал",
+            question_snapshot="Игра?",
             chat_id=1,
-            poll_message_id=20,
-            opened_at="2026-08-31T19:00:00+00:00",
-            target_month_snapshot="2026-09",
-        )
+            poll_message_id=10,
+            opened_at="неизвестно",
+        ).unwrap()
+        error = get_regular_games_for_date(test_db, "2025-02-01").failure()
+        assert isinstance(error, InvalidData) and error.field == "games.opened_at"
+        assert "broken-time" in error.detail
 
-        game = db.get_monthly_game_by_target_month("2026-09")
+    def test_get_monthly_game_by_target_month_finds_closed_game(
+        self, test_db: DB
+    ) -> None:
+        # Сентябрьский опрос открыли в августе. Для запрета повтора важен
+        # последний опрос за сентябрь, даже если он уже закрыт, а старый открыт.
+        for poll_id, status, opened_at in (
+            ("older", "open", "2026-08-30T19:00:00+00:00"),
+            ("monthly-september", "closed", "2026-08-31T19:00:00+00:00"),
+        ):
+            create_game(
+                test_db,
+                poll_id=poll_id,
+                kind="monthly_subscription",
+                status=status,
+                poll_template_id=None,
+                poll_name_snapshot="monthly_subscription",
+                question_snapshot="Абонемент?",
+                chat_id=1,
+                poll_message_id=20,
+                opened_at=opened_at,
+                target_month_snapshot="2026-09",
+            ).unwrap()
 
+        game = get_monthly_game_by_target_month(test_db, "2026-09").unwrap()
         assert game is not None
         assert game["poll_id"] == "monthly-september"
-        assert db.get_monthly_game_by_target_month("2026-08") is None
-        assert db.get_monthly_game_by_target_month("2026-10") is None
+        assert game["status"] == "closed"
+        assert game["target_month_snapshot"] == "2026-09"
+        assert get_monthly_game_by_target_month(test_db, "2026-08") == Success(None)
+        assert get_monthly_game_by_target_month(test_db, "2026-10") == Success(None)
 
     def test_monthly_votes_and_stats(self, test_db: DB) -> None:
         save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
@@ -700,32 +823,30 @@ class TestDBPolls:
             test_db.conn.commit()
 
     # В каждом случае меняем только нужную часть схемы рабочего API. Иначе
-    # init_db может упасть из-за отсутствия другой таблицы и скрыть регрессию.
-    def test_init_db_fails_on_legacy_poll_templates_schema(self) -> None:
-        db.init_db()
-        with db._connect() as conn:
-            conn.execute("ALTER TABLE poll_templates RENAME COLUMN cost_per_game TO monthly_cost")
+    # открытие БД может упасть из-за отсутствия другой таблицы и скрыть регрессию.
+    def test_open_fails_on_legacy_poll_templates_schema(self, test_db: DB) -> None:
+        test_db.conn.execute(
+            "ALTER TABLE poll_templates RENAME COLUMN cost_per_game TO monthly_cost"
+        )
 
         with pytest.raises(sqlite3.DatabaseError, match="poll_templates: unexpected columns.*monthly_cost"):
-            db.init_db()
+            DB(test_db.path)
 
-    def test_init_db_fails_on_legacy_games_snapshot_column(self) -> None:
-        db.init_db()
-        with db._connect() as conn:
-            conn.execute(
-                "ALTER TABLE games RENAME COLUMN cost_per_game_snapshot TO monthly_cost_snapshot"
-            )
+    def test_open_fails_on_legacy_games_snapshot_column(self, test_db: DB) -> None:
+        test_db.conn.execute(
+            "ALTER TABLE games RENAME COLUMN cost_per_game_snapshot TO monthly_cost_snapshot"
+        )
 
         with pytest.raises(sqlite3.DatabaseError, match="games: unexpected columns.*monthly_cost_snapshot"):
-            db.init_db()
+            DB(test_db.path)
 
-    def test_init_db_fails_when_poll_template_id_is_not_primary_key(self) -> None:
-        db.init_db()
-        with db._connect() as conn:
-            # CREATE TABLE AS сохраняет имена колонок, но не переносит первичный ключ.
-            conn.execute("CREATE TABLE without_key AS SELECT * FROM poll_templates")
-            conn.execute("DROP TABLE poll_templates")
-            conn.execute("ALTER TABLE without_key RENAME TO poll_templates")
+    def test_open_fails_when_poll_template_id_is_not_primary_key(
+        self, test_db: DB
+    ) -> None:
+        # CREATE TABLE AS сохраняет имена колонок, но не переносит первичный ключ.
+        test_db.conn.execute("CREATE TABLE without_key AS SELECT * FROM poll_templates")
+        test_db.conn.execute("DROP TABLE poll_templates")
+        test_db.conn.execute("ALTER TABLE without_key RENAME TO poll_templates")
 
         with pytest.raises(sqlite3.DatabaseError, match="poll_templates: primary key"):
-            db.init_db()
+            DB(test_db.path)

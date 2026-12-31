@@ -4,9 +4,12 @@ import json
 import logging
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import UTC, date, datetime
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
+from datetime import UTC, date, datetime, timedelta
 from functools import wraps
+from pathlib import Path
+from stat import S_ISREG
 from typing import Concatenate, Literal
 
 from returns.result import Failure, Success, safe
@@ -18,10 +21,11 @@ from .db_fund import (
     read_fund_balance,
 )
 from .db_schema import SCHEMA_VERSION as SCHEMA_VERSION
-from .db_schema import open_existing
+from .db_schema import new_database_file, open_existing
 from .db_votes import read_monthly_votes, valid_option_ids
 from .types import (
     AlreadyExists,
+    CancellationCharges,
     ConstraintKind,
     ConstraintViolation,
     DBError,
@@ -30,23 +34,29 @@ from .types import (
     GameParticipant,
     GamePollStats,
     GamePollStatsSummary,
+    GameRefund,
+    GameSkip,
+    GameSkips,
     InvalidData,
     InvariantViolation,
     JsonValue,
     MonthlyVotes,
     NotFound,
+    ParticipantCharge,
     Player,
     PlayerId,
     PlayerStats,
     PollTemplate,
+    PollTemplateId,
     PollTemplateInput,
     SingleGameIncomeRow,
     SingleGameIncomeStats,
     StorageFailure,
     SubscribersByTemplateId,
+    SubscriptionDebit,
     TransactionMode,
 )
-from .utils import normalize_telegram_username
+from .utils import next_game_moscow, normalize_telegram_username
 
 LOGGER = logging.getLogger(__name__)
 
@@ -61,15 +71,20 @@ class DB:
 
     def __init__(
         self,
-        path: str,
+        path: str | Path,
         logger: logging.Logger | None = None,
     ):
         self.logger: logging.Logger = logger or LOGGER
-        self.logger.debug("Открытие БД: %s", path)
+        self.path = Path(path).resolve()
+        self.logger.debug("Открытие БД: %s", self.path)
 
-        self.conn = open_existing(path, startup=True)
-        self.conn.autocommit = True
-        self.conn.row_factory = sqlite3.Row
+        self.conn = open_existing(self.path, startup=True)
+        try:
+            self.conn.autocommit = True
+            self.conn.row_factory = sqlite3.Row
+        except BaseException:
+            self.conn.close()
+            raise
 
     def close(self) -> None:
         self.conn.close()
@@ -155,6 +170,27 @@ def _rollback_best_effort(conn: sqlite3.Connection, *, operation_name: str) -> N
         LOGGER.exception("Не удалось откатить транзакцию %s", operation_name)
 
 
+@contextmanager
+def transaction(
+    db: DB,
+    *,
+    operation_name: str,
+    mode: TransactionMode = TransactionMode.IMMEDIATE,
+) -> Generator[sqlite3.Connection]:
+    """Граница синхронной транзакции на соединении бота."""
+    conn = db.conn
+    # Отказ BEGIN, в том числе при вложенной записи, не даёт права на откат.
+    conn.execute(f"BEGIN {mode.value}")
+    try:
+        yield conn
+        # Доменный отказ мог уже завершить транзакцию явным ROLLBACK.
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    except BaseException:
+        _rollback_best_effort(conn, operation_name=operation_name)
+        raise
+
+
 def run_transaction[T](
     db: DB,
     *,
@@ -173,24 +209,18 @@ def run_transaction[T](
                 )
             )
 
-        conn.execute(f"BEGIN {mode.value}")
-        try:
+        with transaction(db, operation_name=operation_name, mode=mode):
             result = operation()
             match result:
                 case Success(_):
-                    conn.execute("COMMIT")
+                    return result
                 case Failure(_):
                     conn.execute("ROLLBACK")
+                    return result
                 case _:
                     raise TypeError(
                         f"{operation_name} вернула не Result: {type(result).__name__}"
                     )
-            return result
-        except BaseException:
-            # Ошибка COMMIT и отмена задачи тоже требуют отката. Только ошибки
-            # SQLite преобразуем в Failure, остальные возвращаем вызывающему коду.
-            _rollback_best_effort(conn, operation_name=operation_name)
-            raise
     except sqlite3.Error as error:
         return Failure(map_sqlite_error(error, operation=operation_name))
 
@@ -227,6 +257,77 @@ def transactional[T, **P](operation: _DBOperation[T, P]) -> _DBOperation[T, P]:
         )
 
     return wrapper
+
+
+def _backup_dir(db_path: Path) -> Path:
+    return db_path.parent / "backups"
+
+
+def _backup_label(reason: str) -> str:
+    label = "".join(
+        char if char.isalnum() or char in "-_" else "_"
+        for char in reason.strip().lower()
+    )
+    return label.strip("_") or "manual"
+
+
+def create_backup(db: DB, reason: str) -> DBResult[Path]:
+    """Снимает копию в потоке владельца соединения, включая записи из WAL."""
+    try:
+        # backup() ждал бы завершения собственной записи, блокируя event loop.
+        if db.conn.in_transaction:
+            return Failure(
+                InvariantViolation("Нельзя создавать бэкап внутри транзакции")
+            )
+        # Открытое соединение может пережить исчезновение файла или тома.
+        # Не создаём каталог копий на месте пропавшего тома.
+        db.path.stat()
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        path = _backup_dir(db.path) / f"{stamp}_{_backup_label(reason)}.sqlite3"
+        with (
+            new_database_file(path) as stage,
+            closing(sqlite3.connect(stage)) as target,
+        ):
+            db.conn.backup(target)
+        return Success(path)
+    except sqlite3.Error as error:
+        return Failure(map_sqlite_error(error, operation="create_backup"))
+    except OSError as error:
+        return Failure(StorageFailure("create_backup", None, None, str(error)))
+
+
+def cleanup_old_backups(
+    db_path: Path,
+    retention_days: int = BACKUP_RETENTION_DAYS,
+    now: datetime | None = None,
+) -> DBResult[int]:
+    """Удаляет старые снимки по пути, не обращаясь к соединению бота."""
+    if type(retention_days) is not int or retention_days < 0:
+        return Failure(
+            InvalidData("retention_days", "Ожидалось целое число дней от нуля")
+        )
+    current_time = now if now is not None else datetime.now(UTC)
+    if current_time.utcoffset() is None:
+        return Failure(InvalidData("now", "Нужно время с часовым поясом"))
+    cutoff = (current_time - timedelta(days=retention_days)).timestamp()
+    deleted = 0
+    try:
+        # glob подавляет ошибки обхода. Только отсутствие самого каталога
+        # означает, что ещё не было копий, а не отказ хранилища.
+        try:
+            files = list(_backup_dir(db_path).iterdir())
+        except FileNotFoundError:
+            return Success(0)
+        for path in files:
+            if path.suffix != ".sqlite3":
+                continue
+            info = path.lstat()
+            if S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+                deleted += 1
+    except OSError as error:
+        return Failure(StorageFailure("cleanup_old_backups", None, None, str(error)))
+    return Success(deleted)
 
 
 @safe(exceptions=(TypeError, ValueError))
@@ -368,6 +469,21 @@ def _update_player_balance(db: DB, player_id: int, amount: int) -> DBResult[None
 @transactional
 def update_player_balance(db: DB, player_id: int, amount: int) -> DBResult[None]:
     return _update_player_balance(db, player_id, amount)
+
+
+@transactional
+def rename_player(db: DB, user_id: PlayerId, fullname: str) -> DBResult[None]:
+    fullname = fullname.strip()
+    if not fullname:
+        return Failure(InvalidData("fullname", "Имя игрока не может быть пустым"))
+
+    cursor = db.conn.execute(
+        "UPDATE players SET fullname = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (fullname, user_id),
+    )
+    if cursor.rowcount == 0:
+        return Failure(NotFound("player", user_id))
+    return Success(None)
 
 
 @transactional
@@ -627,6 +743,84 @@ def clear_paid_poll_subscriptions(db: DB) -> DBResult[None]:
     )
     return Success(None)
 
+
+def _check_game_date(value: object, field: str = "game_date") -> None:
+    # fromisoformat принимает и YYYYMMDD, но для сортировки и поиска по паре
+    # одна московская дата должна иметь единственное текстовое представление.
+    try:
+        if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+            raise ValueError
+    except ValueError as error:
+        raise _InvalidField(field, f"Ожидалась дата YYYY-MM-DD, получено {value!r}") from error
+
+
+def _check_game_date_and_hall(game_date: str, hall_id: PollTemplateId | None) -> None:
+    _check_game_date(game_date)
+    if hall_id is not None:
+        _integer(hall_id, "hall_id")
+
+
+def _game_skip(game_date: str, hall_id: PollTemplateId | None) -> GameSkip:
+    _check_game_date_and_hall(game_date, hall_id)
+    return game_date, hall_id
+
+
+# Для NULL обычный составной UNIQUE не видит повторов. Общие отмены
+# защищает отдельный частичный индекс на дату.
+_INSERT_GAME_SKIP = """
+    INSERT INTO game_skips (game_date, poll_template_id) VALUES (?, ?)
+    ON CONFLICT(game_date, poll_template_id) DO NOTHING
+    ON CONFLICT(game_date) WHERE poll_template_id IS NULL DO NOTHING
+"""
+
+
+@transactional
+def add_game_skip(
+    db: DB, game_date: str, hall_id: PollTemplateId | None = None
+) -> DBResult[None]:
+    """Исключает игру в одном зале или во всех залах на дату по Москве."""
+    key = _game_skip(game_date, hall_id)
+    try:
+        cursor = db.conn.execute(_INSERT_GAME_SKIP, key)
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+            return Failure(NotFound("hall", hall_id))
+        raise
+    if cursor.rowcount == 0:
+        return Failure(AlreadyExists("game_skip", key))
+    return Success(None)
+
+
+@transactional
+def remove_game_skip(
+    db: DB, game_date: str, hall_id: PollTemplateId | None = None
+) -> DBResult[None]:
+    """Без ID зала снимает все исключения на дату, а не только общее."""
+    key = _game_skip(game_date, hall_id)
+    cursor = db.conn.execute(
+        """
+        DELETE FROM game_skips
+        WHERE game_date = ?1 AND (?2 IS NULL OR poll_template_id = ?2)
+        """,
+        key,
+    )
+    if cursor.rowcount == 0:
+        return Failure(NotFound("game_skip", key))
+    return Success(None)
+
+
+@query
+def get_game_skips(db: DB) -> DBResult[GameSkips]:
+    """Возвращает исключения по дате и ID зала, общее первым в каждой дате."""
+    rows = db.conn.execute(
+        """
+        SELECT game_date, poll_template_id FROM game_skips
+        ORDER BY game_date, poll_template_id
+        """
+    )
+    return Success([_game_skip(day, hall_id) for day, hall_id in rows])
+
+
 @transactional
 def add_transaction(
     db: DB,
@@ -686,6 +880,45 @@ def update_fund_balance(db: DB, amount: int) -> DBResult[None]:
     return _update_fund_balance(db, amount)
 
 
+def _subscription_json(raw: object, field: str = "subscription_json") -> str | None:
+    # Только SQL NULL означает старое списание без разбивки. Повреждённый
+    # снимок нельзя заменять расчётом по названиям залов из описания.
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise _InvalidField(field, "Ожидалась строка JSON с разбивкой абонемента")
+
+    def unique_fields(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        # Обычный json.loads оставляет последнее значение повторного ключа.
+        # Так из двух разных чисел оплаченных игр мы бы молча выбрали одно.
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise _InvalidField(field, "Повтор ключа в разбивке абонемента")
+        return fields
+
+    try:
+        halls: JsonValue = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as error:
+        raise _InvalidField(field, "Некорректный JSON абонемента") from error
+    if not isinstance(halls, dict) or not halls:
+        raise _InvalidField(field, "Ожидался непустой объект с залами")
+    for key, hall in halls.items():
+        try:
+            if str(int(key)) != key:
+                raise ValueError
+        except ValueError as error:
+            raise _InvalidField(field, f"Некорректный ID зала: {key!r}") from error
+        match hall:
+            case {"games": games, "excluded": list() as excluded}:
+                if type(games) is not int or games <= 0:
+                    raise _InvalidField(field, f"Зал {key}: нужно положительное число игр")
+                for day in excluded:
+                    _check_game_date(day, field)
+            case _:
+                raise _InvalidField(field, f"Зал {key}: нужны games и список excluded")
+    # Порядок залов определяет, на какой зал придётся остаток от деления цены комбо.
+    # Сохраняем исходный текст, не пересобирая объект и не сортируя ключи.
+    return raw
 
 
 def _insert_transaction(
@@ -696,17 +929,18 @@ def _insert_transaction(
     description: str,
     poll_template_id: int | None = None,
     poll_name_snapshot: str | None = None,
+    subscription_json: str | None = None,
 ) -> DBResult[None]:
     db.conn.execute(
         """
         INSERT INTO transactions (
-            player_id, amount, description, poll_template_id, poll_name_snapshot
-        ) VALUES (?, ?, ?, ?, ?)
+            player_id, amount, description, poll_template_id, poll_name_snapshot, subscription_json
+        ) VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (player_id, amount, description, poll_template_id, poll_name_snapshot),
+        (player_id, amount, description, poll_template_id, poll_name_snapshot, subscription_json),
     )
-
     return Success(None)
+
 
 @transactional
 def update_player_and_fund_balance_atomic(
@@ -756,32 +990,21 @@ def update_player_and_transaction_atomic(
     description: str,
     poll_template_id: int | None = None,
     poll_name_snapshot: str | None = None,
+    *,
+    subscription_json: str | None = None,
 ) -> DBResult[None]:
-    """
-    Атомарно изменяет баланс игрока и добавляет транзакцию (без изменения кассы).
-
-    Используется для восстановления баланса (/restore), где касса не меняется.
-
-    Args:
-        player_id: ID игрока
-        amount: Сумма изменения баланса
-        description: Описание транзакции
-        poll_template_id: ID шаблона опроса (необязательно)
-        poll_name_snapshot: Историческое имя зала (необязательно)
-
-    Returns:
-        Success(None) или Failure с причиной отказа операции.
-    """
-    return (
-        _update_player_balance(db, player_id=player_id, amount=amount) \
-            .bind(lambda _: _insert_transaction(
-                db,
-                player_id=player_id,
-                amount=amount,
-                description=description,
-                poll_template_id=poll_template_id,
-                poll_name_snapshot=poll_name_snapshot,
-            ))
+    """Восстановление баланса или списание за абонемент без изменения кассы."""
+    snapshot = _subscription_json(subscription_json)
+    return _update_player_balance(db, player_id, amount).bind(
+        lambda _: _insert_transaction(
+            db,
+            player_id=player_id,
+            amount=amount,
+            description=description,
+            poll_template_id=poll_template_id,
+            poll_name_snapshot=poll_name_snapshot,
+            subscription_json=snapshot,
+        )
     )
 
 
@@ -1100,6 +1323,224 @@ def get_open_games(db: DB) -> DBResult[list[GameInfo]]:
     return Success([_make_game_info(row) for row in rows])
 
 
+def _legacy_game_date(row: sqlite3.Row) -> str:
+    try:
+        opened_at = datetime.fromisoformat(row["opened_at"])
+    except ValueError as error:
+        raise _InvalidField(
+            "games.opened_at",
+            f"Неверное время открытия опроса {row['poll_id']!r}: {row['opened_at']!r}",
+        ) from error
+    return next_game_moscow(dict(row), opened_at).date().isoformat()
+
+
+@query
+def get_regular_games_for_date(
+    db: DB, game_date: str, hall_id: PollTemplateId | None = None
+) -> DBResult[list[GameInfo]]:
+    """Ищет открытые и закрытые обычные игры на московскую дату."""
+    _check_game_date_and_hall(game_date, hall_id)
+    # Сохранённая дата не зависит от изменения или удаления шаблона. Для
+    # старых опросов ближайшая игра по расписанию бывает через полную неделю.
+    # Если SQLite не разобрал opened_at, передаём запись на явную проверку.
+    rows = db.conn.execute(
+        """
+        SELECT g.*, t.game_day, t.game_hour_utc, t.game_minute_utc
+        FROM games g LEFT JOIN poll_templates t ON t.id = g.poll_template_id
+        WHERE g.kind = 'regular' AND g.status IN ('open', 'closed')
+          AND (?2 IS NULL OR g.poll_template_id = ?2)
+          AND (g.game_date = ?1 OR (
+              g.game_date IS NULL AND t.id IS NOT NULL
+              AND (date(g.opened_at, '+3 hours') BETWEEN date(?1, '-7 days') AND ?1
+                   OR date(g.opened_at, '+3 hours') IS NULL)
+          ))
+        """,
+        (game_date, hall_id),
+    )
+    games: list[GameInfo] = []
+    for row in rows:
+        game = _make_game_info(row)
+        if game["game_date"] is None:
+            game["game_date"] = _legacy_game_date(row)
+        if game["game_date"] == game_date:
+            games.append(game)
+    return Success(games)
+
+
+# Предварительный расчёт и подтверждение должны считать предыдущие возвраты
+# по одной и той же паре: исходное списание и зал, в том числе удалённый.
+_SUBSCRIPTION_DEBITS = """
+    SELECT t.id, t.player_id, -t.amount AS paid, t.description, t.subscription_json,
+           COUNT(r.id) AS previous_games, COALESCE(SUM(r.amount), 0) AS returned
+    FROM transactions t LEFT JOIN transactions r
+      ON r.refund_subscription_id = t.id AND r.poll_template_id IS ?
+    WHERE t.amount < 0 AND t.description LIKE ?
+"""
+
+
+@read_snapshot
+def get_cancellation_charges(
+    db: DB, poll_id: str, hall_id: PollTemplateId | None, month: str
+) -> DBResult[CancellationCharges]:
+    """Состав игры и покупки абонементов с предыдущими возвратами за этот зал."""
+    _check_month(month)
+    if hall_id is not None:
+        _integer(hall_id, "hall_id")
+    rows = db.conn.execute(
+        """
+        SELECT player_id, charged_amount, charge_source, is_subscriber
+        FROM game_participants WHERE game_poll_id = ? ORDER BY player_id
+        """,
+        (_poll_id(poll_id),),
+    )
+    participants: list[ParticipantCharge] = [
+        {
+            "player_id": _integer(row["player_id"], "game_participants.player_id"),
+            "charged_amount": _integer(row["charged_amount"], "game_participants.charged_amount"),
+            "charge_source": row["charge_source"],
+            "is_subscriber": bool(row["is_subscriber"]),
+        }
+        for row in rows
+    ]
+
+    # Абонемент оплачен и теми, кто не записался на игру. Месяц берём из
+    # описания, а не из даты покупки. У комбо одна проводка на несколько залов,
+    # поэтому только прошлые возвраты ограничиваем залом. NULL не означает все залы.
+    rows = db.conn.execute(
+        _SUBSCRIPTION_DEBITS + " GROUP BY t.id ORDER BY t.id",
+        (hall_id, f"Абонемент: % ({month})"),
+    )
+    subscriptions: list[SubscriptionDebit] = [
+        {
+            "id": _integer(row["id"], "transactions.id"),
+            "player_id": _integer(row["player_id"], "transactions.player_id"),
+            "paid": _integer(row["paid"], "transactions.paid"),
+            "description": row["description"],
+            "subscription_json": _subscription_json(
+                row["subscription_json"], f"transactions[{row['id']}].subscription_json"
+            ),
+            "previous_games": _integer(row["previous_games"], "transactions.previous_games"),
+            "returned": _integer(row["returned"], "transactions.returned"),
+        }
+        for row in rows
+    ]
+    return Success((participants, subscriptions))
+
+
+def _credit_game_refund(
+    db: DB,
+    game_date: str,
+    template_id: PollTemplateId | None,
+    name: str,
+    refund: GameRefund,
+) -> DBResult[None]:
+    player_id = _integer(refund.player_id, "player_id")
+    amount = _integer(refund.amount, "amount")
+    if amount <= 0:
+        return Failure(InvalidData("amount", "Сумма возврата должна быть положительной"))
+
+    kind = "разовая игра"
+    if refund.subscription_id is not None:
+        kind = "абонемент"
+        debit_id = _integer(refund.subscription_id, "subscription_id")
+        previous = _integer(refund.previously_returned, "previously_returned")
+        # Между расчётом и подтверждением могли отменить другую игру.
+        # Даже при той же цене абонемента это меняет округление следующей доли.
+        debit = db.conn.execute(
+            _SUBSCRIPTION_DEBITS + " AND t.id = ? AND t.player_id = ? GROUP BY t.id",
+            (template_id, f"Абонемент: % ({game_date[:7]})", debit_id, player_id),
+        ).fetchone()
+        if debit is None:
+            return Failure(NotFound("subscription", debit_id))
+        if _integer(debit["returned"], "transactions.returned") != previous:
+            return Failure(
+                InvariantViolation(
+                    f"Сумма предыдущих возвратов по списанию {debit_id} изменилась"
+                )
+            )
+
+    # Конфликтом считаем только повтор за ту же игру тому же игроку.
+    # Другие ограничения и сбои SQLite должен обработать владелец транзакции.
+    cursor = db.conn.execute(
+        """
+        INSERT INTO transactions (
+            player_id, amount, description, poll_template_id, poll_name_snapshot,
+            refund_poll_id, refund_subscription_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(refund_poll_id, player_id) WHERE refund_poll_id IS NOT NULL DO NOTHING
+        """,
+        (
+            player_id,
+            amount,
+            f"Возврат: {name} ({game_date}), {kind}",
+            template_id,
+            name,
+            refund.poll_id,
+            refund.subscription_id,
+        ),
+    )
+    if cursor.rowcount == 0:
+        return Failure(AlreadyExists("refund", (refund.poll_id, player_id)))
+    return _update_player_balance(db, player_id, amount)
+
+
+type _CancelledGames = dict[str, tuple[PollTemplateId | None, str]]
+
+
+@transactional
+def refund_closed_games_atomic(
+    db: DB,
+    game_date: str,
+    hall_id: PollTemplateId | None,
+    poll_ids: tuple[str, ...],
+    refunds: tuple[GameRefund, ...],
+) -> DBResult[None]:
+    """Отменяет закрытые игры и зачисляет возвраты без изменения кассы и аренды."""
+    skip = _game_skip(game_date, hall_id)
+    if not poll_ids:
+        return Failure(InvalidData("poll_ids", "Не указаны игры для отмены"))
+
+    games: _CancelledGames = {}
+    for poll_id in poll_ids:
+        # Для старых игр поиск восстановил дату по расписанию. Фиксируем её
+        # только при отмене, не заменяя дату, уже сохранённую в истории.
+        row = db.conn.execute(
+            """
+            UPDATE games SET status = 'cancelled', game_date = ?1, updated_at = CURRENT_TIMESTAMP
+            WHERE poll_id = ?2 AND kind = 'regular' AND status = 'closed'
+              AND (game_date IS NULL OR game_date = ?1)
+              AND (?3 IS NULL OR poll_template_id = ?3)
+            RETURNING poll_template_id, poll_name_snapshot
+            """,
+            (game_date, _poll_id(poll_id), hall_id),
+        ).fetchone()
+        if row is None:
+            exists = db.conn.execute(
+                "SELECT 1 FROM games WHERE poll_id = ?", (poll_id,)
+            ).fetchone()
+            if exists is None:
+                return Failure(NotFound("game", poll_id))
+            return Failure(InvariantViolation(f"Игра {poll_id} уже отменена или изменилась"))
+        games[poll_id] = row["poll_template_id"], row["poll_name_snapshot"]
+
+    for refund in refunds:
+        game = games.get(_poll_id(refund.poll_id))
+        if game is None:
+            return Failure(InvalidData("poll_id", f"Игра {refund.poll_id} не входит в отмену"))
+        template_id, name = game
+        match _credit_game_refund(db, game_date, template_id, name, refund):
+            case Success(None):
+                continue
+            case Failure(error):
+                return Failure(error)
+            case _:
+                raise TypeError("_credit_game_refund должна вернуть DBResult[None]")
+
+    # Уже существующее исключение не означает, что деньги были возвращены.
+    db.conn.execute(_INSERT_GAME_SKIP, skip)
+    return Success(None)
+
+
 @query
 def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[GameInfo | None]:
     """Перед созданием опроса отсутствие открытой игры — нормальный результат."""
@@ -1130,6 +1571,24 @@ def get_open_monthly_game(db: DB) -> DBResult[GameInfo | None]:
         ORDER BY opened_at DESC
         LIMIT 1
         """
+    ).fetchone()
+    return Success(_make_game_info(row) if row is not None else None)
+
+
+@query
+def get_monthly_game_by_target_month(
+    db: DB, target_month: str
+) -> DBResult[GameInfo | None]:
+    """Последний опрос за месяц абонемента, независимо от статуса и месяца открытия."""
+    _check_month(target_month, "target_month")
+    row = db.conn.execute(
+        """
+        SELECT * FROM games
+        WHERE kind = 'monthly_subscription' AND target_month_snapshot = ?
+        ORDER BY opened_at DESC
+        LIMIT 1
+        """,
+        (target_month,),
     ).fetchone()
     return Success(_make_game_info(row) if row is not None else None)
 

@@ -13,6 +13,7 @@ from aiogram.types import (
     Update,
 )
 
+from src.db2 import DB
 from src.handlers import register_handlers
 from src.services import BotStateService, PollService
 from tests.poll_templates import make_poll_template
@@ -30,6 +31,7 @@ class TestBalanceCommand:
         mock_get_fund,
         admin_user,
         admin_service,
+        test_db: DB,
     ):
         """Тест команды /balance от администратора."""
         bot = AsyncMock(spec=Bot)
@@ -51,7 +53,7 @@ class TestBalanceCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -78,7 +80,7 @@ class TestBalanceCommand:
 
     @patch("src.handlers.get_player_balance")
     async def test_balance_as_regular_user_zero(
-        self, mock_get_balance, regular_user, admin_service
+        self, mock_get_balance, regular_user, admin_service, test_db: DB
     ):
         """Пользователь с нулевым балансом видит специальный текст."""
         bot = AsyncMock(spec=Bot)
@@ -100,7 +102,7 @@ class TestBalanceCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -113,7 +115,7 @@ class TestBalanceCommand:
 
         await dp.feed_update(bot, Update(update_id=2, message=message))
 
-        mock_get_balance.assert_called_once_with(regular_user.id)
+        mock_get_balance.assert_called_once_with(test_db, regular_user.id)
         assert bot.called
         method = bot.call_args.args[0]
         assert method.text == (
@@ -137,6 +139,7 @@ class TestPayCommand:
         admin_user,
         regular_user,
         admin_service,
+        test_db: DB,
     ):
         """Тест команды /pay в ответ на сообщение."""
         bot = AsyncMock(spec=Bot)
@@ -153,7 +156,7 @@ class TestPayCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         reply_message = Message(
@@ -175,8 +178,13 @@ class TestPayCommand:
 
         await dp.feed_update(bot, Update(update_id=2, message=message))
 
-        mock_ensure.assert_called()
-        mock_update.assert_called_with(regular_user.id, 500, ANY)
+        mock_ensure.assert_called_with(
+            test_db,
+            user_id=regular_user.id,
+            name=regular_user.username,
+            fullname=regular_user.full_name,
+        )
+        mock_update.assert_called_with(test_db, regular_user.id, 500, ANY)
         assert bot.called
         method = bot.call_args.args[0]
         # Проверяем, что в ответе есть гиперссылка на игрока
@@ -191,7 +199,13 @@ class TestPayCommand:
     @patch("src.handlers.update_player_and_fund_balance_atomic", return_value=True)
     @patch("src.handlers.get_player_balance")
     async def test_pay_by_name_single_match(
-        self, mock_get_balance, mock_update, mock_find, admin_user, admin_service
+        self,
+        mock_get_balance,
+        mock_update,
+        mock_find,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Тест команды /pay по имени (одно совпадение)."""
         bot = AsyncMock(spec=Bot)
@@ -216,7 +230,7 @@ class TestPayCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -229,8 +243,8 @@ class TestPayCommand:
 
         await dp.feed_update(bot, Update(update_id=3, message=message))
 
-        mock_find.assert_called_with("Peter")
-        mock_update.assert_called_with(777, 100, ANY)
+        mock_find.assert_called_with(test_db, "Peter")
+        mock_update.assert_called_with(test_db, 777, 100, ANY)
         assert bot.called
         method = bot.call_args.args[0]
         # Проверяем, что в ответе есть гиперссылка на игрока
@@ -240,7 +254,7 @@ class TestPayCommand:
 
     @patch("src.handlers.find_player_by_name")
     async def test_pay_by_name_multiple_matches(
-        self, mock_find, admin_user, admin_service
+        self, mock_find, admin_user, admin_service, test_db: DB
     ):
         """Тест команды /pay по имени (несколько совпадений -> клавиатура)."""
         bot = AsyncMock(spec=Bot)
@@ -259,7 +273,7 @@ class TestPayCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -286,7 +300,7 @@ class TestPayCommand:
     @patch("src.handlers.get_player_balance")
     @patch("src.handlers.update_player_and_fund_balance_atomic", return_value=True)
     async def test_pay_by_id(
-        self, mock_update, mock_get_balance, admin_user, admin_service
+        self, mock_update, mock_get_balance, admin_user, admin_service, test_db: DB
     ):
         """Тест команды /pay по числовому ID."""
         bot = AsyncMock(spec=Bot)
@@ -309,7 +323,7 @@ class TestPayCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -322,8 +336,8 @@ class TestPayCommand:
 
         await dp.feed_update(bot, Update(update_id=7, message=message))
 
-        mock_get_balance.assert_called_with(12345)
-        mock_update.assert_called_with(12345, 500, ANY)
+        mock_get_balance.assert_called_with(test_db, 12345)
+        mock_update.assert_called_with(test_db, 12345, 500, ANY)
         assert bot.called
         method = bot.call_args.args[0]
         # Проверяем, что в ответе есть гиперссылка на игрока
@@ -339,7 +353,7 @@ class TestPayCallback:
     @patch("src.handlers.update_player_and_fund_balance_atomic", return_value=True)
     @patch("src.handlers.get_player_balance")
     async def test_process_pay_select(
-        self, mock_get_balance, mock_update, admin_user, admin_service
+        self, mock_get_balance, mock_update, admin_user, admin_service, test_db: DB
     ):
         """Тест выбора игрока через инлайн-кнопку."""
         bot = AsyncMock(spec=Bot)
@@ -356,7 +370,7 @@ class TestPayCallback:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         orig_message = Message(
@@ -377,8 +391,8 @@ class TestPayCallback:
 
         await dp.feed_update(bot, Update(update_id=6, callback_query=callback_query))
 
-        mock_update.assert_called_with(1, 500, ANY)
-        mock_get_balance.assert_called_once_with(1)
+        mock_update.assert_called_with(test_db, 1, 500, ANY)
+        mock_get_balance.assert_called_once_with(test_db, 1)
         # Проверяем, что баланс был успешно обновлен (через логи или состояние)
         # Так как edit_text вызывается через aiogram API, мы не можем напрямую
         # проверить вызов метода бота. Достаточно убедиться, что функции
@@ -392,7 +406,13 @@ class TestPlayerCommand:
     @patch("src.handlers.get_player_info")
     @patch("src.handlers.ensure_player")
     async def test_player_reply_as_admin(
-        self, mock_ensure, mock_get_info, admin_user, regular_user, admin_service
+        self,
+        mock_ensure,
+        mock_get_info,
+        admin_user,
+        regular_user,
+        admin_service,
+        test_db: DB,
     ):
         """Тест /player в ответ на сообщение — карточка одного игрока."""
         bot = AsyncMock(spec=Bot)
@@ -414,7 +434,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         reply_message = Message(
@@ -435,8 +455,13 @@ class TestPlayerCommand:
 
         await dp.feed_update(bot, Update(update_id=2, message=message))
 
-        mock_ensure.assert_called_once()
-        mock_get_info.assert_called_once_with(regular_user.id)
+        mock_ensure.assert_called_once_with(
+            test_db,
+            user_id=regular_user.id,
+            name=regular_user.username,
+            fullname=regular_user.full_name,
+        )
+        mock_get_info.assert_called_once_with(test_db, regular_user.id)
         assert bot.called
         method = bot.call_args.args[0]
         assert "Regular User" in method.text or "regular_user" in method.text
@@ -447,7 +472,7 @@ class TestPlayerCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_player_info")
     async def test_player_by_id(
-        self, mock_get_info, mock_get_templates, admin_user, admin_service
+        self, mock_get_info, mock_get_templates, admin_user, admin_service, test_db: DB
     ):
         """Тест /player по числовому ID."""
         bot = AsyncMock(spec=Bot)
@@ -475,7 +500,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -488,7 +513,8 @@ class TestPlayerCommand:
 
         await dp.feed_update(bot, Update(update_id=3, message=message))
 
-        mock_get_info.assert_called_once_with(12345)
+        mock_get_info.assert_called_once_with(test_db, 12345)
+        mock_get_templates.assert_called_once_with(test_db)
         assert bot.called
         method = bot.call_args.args[0]
         assert "ID Player" in method.text
@@ -498,7 +524,7 @@ class TestPlayerCommand:
     @patch("src.handlers.get_player_info")
     @patch("src.handlers.find_player_by_name")
     async def test_player_by_name_single_match(
-        self, mock_find, mock_get_info, admin_user, admin_service
+        self, mock_find, mock_get_info, admin_user, admin_service, test_db: DB
     ):
         """Тест /player по имени — одно совпадение."""
         bot = AsyncMock(spec=Bot)
@@ -523,7 +549,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -536,15 +562,15 @@ class TestPlayerCommand:
 
         await dp.feed_update(bot, Update(update_id=4, message=message))
 
-        mock_find.assert_called_with("Peter")
-        mock_get_info.assert_called_once_with(777)
+        mock_find.assert_called_with(test_db, "Peter")
+        mock_get_info.assert_called_once_with(test_db, 777)
         assert bot.called
         method = bot.call_args.args[0]
         assert "Peter" in method.text
 
     @patch("src.handlers.find_player_by_name")
     async def test_player_by_name_multiple_matches(
-        self, mock_find, admin_user, admin_service
+        self, mock_find, admin_user, admin_service, test_db: DB
     ):
         """Тест /player по имени — несколько совпадений, клавиатура выбора."""
         bot = AsyncMock(spec=Bot)
@@ -563,7 +589,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -591,7 +617,7 @@ class TestPlayerCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_all_players")
     async def test_player_no_args_list_all(
-        self, mock_get_all, mock_get_templates, admin_user, admin_service
+        self, mock_get_all, mock_get_templates, admin_user, admin_service, test_db: DB
     ):
         """Тест /player без аргументов — список всех игроков."""
         bot = AsyncMock(spec=Bot)
@@ -625,7 +651,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -638,7 +664,8 @@ class TestPlayerCommand:
 
         await dp.feed_update(bot, Update(update_id=6, message=message))
 
-        mock_get_all.assert_called_once()
+        mock_get_all.assert_called_once_with(test_db)
+        mock_get_templates.assert_called_once_with(test_db)
         assert bot.called
         method = bot.call_args.args[0]
         assert "Игроки" in method.text
@@ -661,6 +688,7 @@ class TestPlayerCommand:
         mock_get_templates,
         admin_user,
         admin_service,
+        test_db: DB,
         player_count,
         name_prefix,
     ):
@@ -692,7 +720,7 @@ class TestPlayerCommand:
                 "poll_service": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         message = Message(
             message_id=1,
             date=MagicMock(),
@@ -724,7 +752,7 @@ class TestPlayerCommand:
 
     @patch("src.handlers.get_all_players")
     async def test_player_regular_user_ignored(
-        self, mock_get_all, regular_user, admin_service
+        self, mock_get_all, regular_user, admin_service, test_db: DB
     ):
         """Обычный пользователь не получает ответ на /player."""
         bot = AsyncMock(spec=Bot)
@@ -739,7 +767,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -756,7 +784,9 @@ class TestPlayerCommand:
         assert not bot.called
 
     @patch("src.handlers.get_player_info")
-    async def test_player_id_not_found(self, mock_get_info, admin_user, admin_service):
+    async def test_player_id_not_found(
+        self, mock_get_info, admin_user, admin_service, test_db: DB
+    ):
         """Тест /player по ID — игрок не найден."""
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -771,7 +801,7 @@ class TestPlayerCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -784,7 +814,7 @@ class TestPlayerCommand:
 
         await dp.feed_update(bot, Update(update_id=8, message=message))
 
-        mock_get_info.assert_called_once_with(99999)
+        mock_get_info.assert_called_once_with(test_db, 99999)
         assert bot.called
         method = bot.call_args.args[0]
         assert "не найден" in method.text
@@ -796,7 +826,7 @@ class TestPlayerCallback:
 
     @patch("src.handlers.get_player_info")
     async def test_process_player_select(
-        self, mock_get_info, admin_user, admin_service
+        self, mock_get_info, admin_user, admin_service, test_db: DB
     ):
         """Выбор игрока из списка — сообщение заменяется на карточку."""
         bot = AsyncMock(spec=Bot)
@@ -818,7 +848,7 @@ class TestPlayerCallback:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         orig_message = Message(
@@ -842,7 +872,7 @@ class TestPlayerCallback:
                 bot, Update(update_id=9, callback_query=callback_query)
             )
 
-        mock_get_info.assert_called_once_with(1)
+        mock_get_info.assert_called_once_with(test_db, 1)
         mock_edit_text.assert_called_once()
         # Текст передаётся первым позиционным аргументом
         text = (
@@ -857,7 +887,7 @@ class TestPlayerCallback:
     @patch("src.utils.asyncio.sleep", new_callable=AsyncMock)
     @patch("src.handlers.get_player_info")
     async def test_process_player_select_retries_callback_answer_on_network_error(
-        self, mock_get_info, mock_sleep, admin_user, admin_service
+        self, mock_get_info, mock_sleep, admin_user, admin_service, test_db: DB
     ):
         """Callback answer должен ретраиться и не ронять update при сетевой ошибке."""
         bot = AsyncMock(spec=Bot)
@@ -879,7 +909,7 @@ class TestPlayerCallback:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         orig_message = Message(
@@ -908,7 +938,7 @@ class TestPlayerCallback:
                 bot, Update(update_id=10, callback_query=callback_query)
             )
 
-        mock_get_info.assert_called_once_with(1)
+        mock_get_info.assert_called_once_with(test_db, 1)
         mock_edit_text.assert_called_once()
         assert mock_answer.await_count == 2
         mock_sleep.assert_awaited_once()
@@ -929,6 +959,7 @@ class TestBallDonateCommand:
         admin_user,
         regular_user,
         admin_service,
+        test_db: DB,
     ):
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -950,7 +981,7 @@ class TestBallDonateCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         reply_message = Message(
@@ -971,9 +1002,14 @@ class TestBallDonateCommand:
 
         await dp.feed_update(bot, Update(update_id=21, message=message))
 
-        mock_ensure.assert_called_once()
-        mock_toggle.assert_called_once_with(regular_user.id)
-        mock_get_info.assert_called_once_with(regular_user.id)
+        mock_ensure.assert_called_once_with(
+            test_db,
+            user_id=regular_user.id,
+            name=regular_user.username,
+            fullname=regular_user.full_name,
+        )
+        mock_toggle.assert_called_once_with(test_db, regular_user.id)
+        mock_get_info.assert_called_once_with(test_db, regular_user.id)
         method = bot.call_args.args[0]
         assert "Regular User" in method.text or "regular_user" in method.text
         assert "донат мяча включён" in method.text.lower()
@@ -983,7 +1019,13 @@ class TestBallDonateCommand:
     @patch("src.handlers.toggle_player_ball_donate")
     @patch("src.handlers.find_player_by_name")
     async def test_ball_donate_by_name_toggles_player(
-        self, mock_find, mock_toggle, mock_get_info, admin_user, admin_service
+        self,
+        mock_find,
+        mock_toggle,
+        mock_get_info,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -1008,7 +1050,7 @@ class TestBallDonateCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -1021,15 +1063,17 @@ class TestBallDonateCommand:
 
         await dp.feed_update(bot, Update(update_id=22, message=message))
 
-        mock_find.assert_called_once_with("Peter")
-        mock_toggle.assert_called_once_with(777)
-        mock_get_info.assert_called_once_with(777)
+        mock_find.assert_called_once_with(test_db, "Peter")
+        mock_toggle.assert_called_once_with(test_db, 777)
+        mock_get_info.assert_called_once_with(test_db, 777)
         method = bot.call_args.args[0]
         assert "Peter" in method.text
         assert "донат мяча выключен" in method.text.lower()
         assert "Донат: <b>нет</b>" in method.text
 
-    async def test_ball_donate_regular_user_ignored(self, regular_user, admin_service):
+    async def test_ball_donate_regular_user_ignored(
+        self, regular_user, admin_service, test_db: DB
+    ):
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
@@ -1041,7 +1085,7 @@ class TestBallDonateCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -1063,7 +1107,7 @@ class TestPollIntegration:
 
     @patch("src.handlers.ensure_player")
     async def test_poll_answer_registers_player(
-        self, mock_ensure, regular_user, admin_service
+        self, mock_ensure, regular_user, admin_service, test_db: DB
     ):
         """Проверка, что при голосовании игрок автоматически попадает в БД."""
         bot = AsyncMock(spec=Bot)
@@ -1081,7 +1125,7 @@ class TestPollIntegration:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         poll_answer = PollAnswer(
             poll_id="poll123",
@@ -1093,6 +1137,7 @@ class TestPollIntegration:
         await dp.feed_update(bot, Update(update_id=8, poll_answer=poll_answer))
 
         mock_ensure.assert_called_once_with(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,

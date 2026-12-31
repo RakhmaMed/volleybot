@@ -3,7 +3,7 @@
 import os
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from functools import cache
 from pathlib import Path
@@ -213,6 +213,12 @@ def _data_errors(conn: sqlite3.Connection) -> list[str]:
         ("integrity_check", "PRAGMA integrity_check", [("ok",)]),
         ("foreign_key_check", "PRAGMA foreign_key_check", []),
         (
+            "poll_templates: если cost_per_game = 0, то cost тоже должен быть 0",
+            """SELECT 'id=' || id, name, 'cost=' || cost, 'cost_per_game=' || cost_per_game
+               FROM poll_templates WHERE cost_per_game = 0 AND cost != 0 ORDER BY id""",
+            [],
+        ),
+        (
             "дубль game_skips на все залы (rowid)",
             """SELECT MIN(rowid), MAX(rowid) FROM game_skips NOT INDEXED
                WHERE poll_template_id IS NULL
@@ -256,7 +262,8 @@ def validate_database(path: str | Path) -> None:
 
 
 @contextmanager
-def _new_database(path: str | Path) -> Iterator[sqlite3.Connection]:
+def new_database_file(path: str | Path) -> Generator[Path]:
+    """Публикует закрытый файл SQLite только при успешном выходе из блока."""
     destination = Path(path).absolute()
     # Старый WAL или журнал рядом с новым файлом может быть принят SQLite
     # за часть новой базы. Не удаляем его и не пытаемся восстановить наугад.
@@ -268,8 +275,15 @@ def _new_database(path: str | Path) -> Iterator[sqlite3.Connection]:
     # Временный файл на том же разделе. При ошибке не оставляем частично
     # подготовленную БД, а при гонке не заменяем уже появившийся файл.
     with TemporaryDirectory(dir=destination.parent) as directory:
-        stage = Path(directory) / "new.db"
+        stage = Path(directory) / destination.name
         stage.touch(mode=0o600)
+        yield stage
+        os.link(stage, destination)
+
+
+@contextmanager
+def _new_database(path: str | Path) -> Generator[sqlite3.Connection]:
+    with new_database_file(path) as stage:
         with closing(sqlite3.connect(stage.as_uri(), uri=True)) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
             ddl = _SCHEMA_FILE.read_text(encoding="utf-8")
@@ -279,7 +293,6 @@ def _new_database(path: str | Path) -> Iterator[sqlite3.Connection]:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         validate_database(stage)
-        os.link(stage, destination)
 
 
 def create_database(path: str | Path) -> None:

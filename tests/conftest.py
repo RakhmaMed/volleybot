@@ -13,7 +13,9 @@ from aiogram.types import User
 
 from src.db2 import DB
 from src.db_schema import create_database
-from src.services import AdminService
+
+# Тесты хранилища не должны загружать приложение ради фикстуры прав доступа.
+lazy from src.services import AdminService
 
 
 @pytest.fixture
@@ -25,7 +27,7 @@ def temp_db(tmp_path: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def use_temp_db(monkeypatch: pytest.MonkeyPatch, temp_db: Path) -> None:
-    """Оба API должны открывать один и тот же временный файл, а не рабочую БД."""
+    """Даже при запуске точки входа тест не должен открыть рабочую БД."""
     monkeypatch.setenv("VOLLEYBOT_DB_PATH", str(temp_db))
 
 
@@ -59,11 +61,8 @@ def baseline_db(tmp_path: Path, baseline_version: int) -> Path:
 
 @pytest.fixture
 def test_db(temp_db: Path) -> Iterator[DB]:
-    database = DB(str(temp_db), logging.getLogger(__name__))
-    try:
+    with closing(DB(temp_db, logging.getLogger(__name__))) as database:
         yield database
-    finally:
-        database.close()
 
 
 @pytest.fixture

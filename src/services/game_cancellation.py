@@ -7,6 +7,7 @@ from datetime import date
 from sqlite3 import Row
 
 from ..db import get_cancellation_charges, get_regular_games_for_date
+from ..db2 import DB
 from ..types import GameRefund
 from ..utils import count_games_in_month
 
@@ -70,11 +71,13 @@ def _subscription_share(
     return price + int(index < remainder), games
 
 
-def plan_cancellation(game_date: str, hall_id: int | None) -> CancellationPlan | None:
+def plan_cancellation(
+    db: DB, game_date: str, hall_id: int | None
+) -> CancellationPlan | None:
     games = []
     refunds = []
     legacy = manual = 0
-    for game in get_regular_games_for_date(game_date, hall_id):
+    for game in get_regular_games_for_date(db, game_date, hall_id):
         if game["status"] != "closed":
             continue
         poll_id = game["poll_id"]
@@ -82,7 +85,7 @@ def plan_cancellation(game_date: str, hall_id: int | None) -> CancellationPlan |
         template_id = game["poll_template_id"]
         games.append((poll_id, name))
         participants, charges = get_cancellation_charges(
-            poll_id, template_id, game_date[:7]
+            db, poll_id, template_id, game_date[:7]
         )
         singles = set()
         subscribers = set()

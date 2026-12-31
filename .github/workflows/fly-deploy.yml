@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only --config "${{ matrix.config }}"
+      - name: Validate database and deploy
+        run: ./manage.sh fly-deploy "${{ matrix.config }}"
         env:
           FLY_API_TOKEN: ${{ secrets[matrix.token_secret] }}

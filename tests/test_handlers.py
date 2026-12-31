@@ -1,7 +1,7 @@
 """Тесты для обработчиков команд."""
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiogram import Bot, Dispatcher
@@ -15,10 +15,10 @@ from src.db import (
     get_game_skips,
     get_player_info,
     get_poll_templates,
-    init_db,
     save_poll_template,
     set_player_guest,
 )
+from src.db2 import DB
 from src.handlers import register_handlers
 from src.poll import PollData
 from src.services import BotStateService, PollService
@@ -30,14 +30,14 @@ class TestStartCommand:
     """Тесты для команды /start."""
 
     async def test_start_command_as_admin_when_bot_enabled(
-        self, admin_user, admin_service
+        self, admin_user, admin_service, test_db: DB
     ):
         """Тест команды /start от администратора при включённом боте."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
         bot_state_service.set_enabled(True)
 
         dp.workflow_data.update(
@@ -48,7 +48,7 @@ class TestStartCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = MagicMock(spec=Message)
         message.from_user = admin_user
@@ -60,14 +60,14 @@ class TestStartCommand:
         # В реальном сценарии обработчик должен ответить соответствующим сообщением
 
     async def test_start_command_as_admin_when_bot_disabled(
-        self, admin_user, admin_service
+        self, admin_user, admin_service, test_db: DB
     ):
         """Тест команды /start от администратора при выключенном боте."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
         bot_state_service.set_enabled(False)
 
         dp.workflow_data.update(
@@ -78,7 +78,7 @@ class TestStartCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = MagicMock(spec=Message)
         message.from_user = admin_user
@@ -90,13 +90,15 @@ class TestStartCommand:
         bot_state_service.set_enabled(True)
         assert bot_state_service.is_enabled() is True
 
-    async def test_start_command_as_regular_user(self, regular_user, admin_service):
+    async def test_start_command_as_regular_user(
+        self, regular_user, admin_service, test_db: DB
+    ):
         """Тест команды /start от обычного пользователя."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -106,7 +108,7 @@ class TestStartCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = MagicMock(spec=Message)
         message.from_user = regular_user
@@ -121,13 +123,13 @@ class TestStartCommand:
 class TestStopCommand:
     """Тесты для команды /stop."""
 
-    async def test_stop_command_as_admin(self, admin_user, admin_service):
+    async def test_stop_command_as_admin(self, admin_user, admin_service, test_db: DB):
         """Тест команды /stop от администратора."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
         bot_state_service.set_enabled(True)
 
         dp.workflow_data.update(
@@ -138,7 +140,7 @@ class TestStopCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = MagicMock(spec=Message)
         message.from_user = admin_user
@@ -155,13 +157,13 @@ class TestStopCommand:
 class TestScheduleCommand:
     """Тесты для команды /schedule."""
 
-    async def test_schedule_command(self, regular_user, admin_service):
+    async def test_schedule_command(self, regular_user, admin_service, test_db: DB):
         """Тест вывода команды /schedule."""
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -171,7 +173,7 @@ class TestScheduleCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         polls = [
             make_poll_template(
@@ -216,7 +218,12 @@ class TestSubsCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_all_players")
     async def test_subs_command_as_admin(
-        self, mock_get_players, mock_get_templates, admin_user, admin_service
+        self,
+        mock_get_players,
+        mock_get_templates,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Тест команды /subs от администратора."""
         bot = AsyncMock(spec=Bot)
@@ -247,7 +254,7 @@ class TestSubsCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -273,7 +280,12 @@ class TestSubsCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_all_players")
     async def test_subs_command_as_regular_user(
-        self, mock_get_players, mock_get_templates, regular_user, admin_service
+        self,
+        mock_get_players,
+        mock_get_templates,
+        regular_user,
+        admin_service,
+        test_db: DB,
     ):
         """Тест команды /subs от обычного пользователя (без ответа)."""
         bot = AsyncMock(spec=Bot)
@@ -291,7 +303,7 @@ class TestSubsCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -309,7 +321,12 @@ class TestSubsCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_all_players")
     async def test_subs_command_no_templates(
-        self, mock_get_players, mock_get_templates, admin_user, admin_service
+        self,
+        mock_get_players,
+        mock_get_templates,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Тест команды /subs когда шаблонов нет."""
         bot = AsyncMock(spec=Bot)
@@ -327,7 +344,7 @@ class TestSubsCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -348,7 +365,12 @@ class TestSubsCommand:
     @patch("src.handlers.get_poll_templates")
     @patch("src.handlers.get_all_players")
     async def test_subs_command_marks_disabled_poll(
-        self, mock_get_players, mock_get_templates, admin_user, admin_service
+        self,
+        mock_get_players,
+        mock_get_templates,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Выключенные шаблоны должны помечаться в /subs."""
         bot = AsyncMock(spec=Bot)
@@ -376,7 +398,7 @@ class TestSubsCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -395,17 +417,17 @@ class TestSubsCommand:
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_by_username_adds_subscription(
-        self, mock_create_backup, admin_user, regular_user, admin_service
+        self, mock_create_backup, admin_user, regular_user, admin_service, test_db: DB
     ):
         """/subs add добавляет абонемент по @username."""
-        init_db()
         ensure_player(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,
         )
         poll_template_id = save_poll_template(
-            {"name": "Пятница", "message": "Играем?", "place": "Зал 1"}
+            test_db, {"name": "Пятница", "message": "Играем?", "place": "Зал 1"}
         )
 
         bot = AsyncMock(spec=Bot)
@@ -418,7 +440,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -431,26 +453,28 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=10, message=message))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert regular_user.id in template["subs"]
-        mock_create_backup.assert_called_once_with("subs_command")
+        mock_create_backup.assert_called_once_with(test_db, "subs_command")
         method = bot.call_args.args[0]
         assert "Абонемент добавлен" in (method.text or "")
         assert "Пятница" in (method.text or "")
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_by_id_adds_subscription(
-        self, mock_create_backup, admin_user, regular_user, admin_service
+        self, mock_create_backup, admin_user, regular_user, admin_service, test_db: DB
     ):
         """/subs add добавляет абонемент по ID игрока."""
-        init_db()
         ensure_player(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,
         )
-        poll_template_id = save_poll_template({"name": "Среда", "message": "Играем?"})
+        poll_template_id = save_poll_template(
+            test_db, {"name": "Среда", "message": "Играем?"}
+        )
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -462,7 +486,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -475,19 +499,20 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=11, message=message))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert regular_user.id in template["subs"]
-        mock_create_backup.assert_called_once_with("subs_command")
+        mock_create_backup.assert_called_once_with(test_db, "subs_command")
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_by_name_adds_subscription(
-        self, mock_create_backup, admin_user, admin_service
+        self, mock_create_backup, admin_user, admin_service, test_db: DB
     ):
         """/subs add добавляет абонемент по имени игрока."""
-        init_db()
-        ensure_player(user_id=222, name="ivan", fullname="Иван Петров")
-        poll_template_id = save_poll_template({"name": "Вторник", "message": "Играем?"})
+        ensure_player(test_db, user_id=222, name="ivan", fullname="Иван Петров")
+        poll_template_id = save_poll_template(
+            test_db, {"name": "Вторник", "message": "Играем?"}
+        )
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -499,7 +524,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -512,20 +537,21 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=12, message=message))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert 222 in template["subs"]
-        mock_create_backup.assert_called_once_with("subs_command")
+        mock_create_backup.assert_called_once_with(test_db, "subs_command")
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_ambiguous_name_uses_callback(
-        self, mock_create_backup, admin_user, admin_service
+        self, mock_create_backup, admin_user, admin_service, test_db: DB
     ):
         """При нескольких совпадениях /subs add показывает кнопки, callback добавляет выбранного."""
-        init_db()
-        ensure_player(user_id=301, name="ivan1", fullname="Иван Один")
-        ensure_player(user_id=302, name="ivan2", fullname="Иван Два")
-        poll_template_id = save_poll_template({"name": "Четверг", "message": "Играем?"})
+        ensure_player(test_db, user_id=301, name="ivan1", fullname="Иван Один")
+        ensure_player(test_db, user_id=302, name="ivan2", fullname="Иван Два")
+        poll_template_id = save_poll_template(
+            test_db, {"name": "Четверг", "message": "Играем?"}
+        )
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -537,7 +563,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -571,24 +597,25 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=14, callback_query=callback_query))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert 302 in template["subs"]
         assert 301 not in template["subs"]
-        mock_create_backup.assert_called_once_with("subs_command")
+        mock_create_backup.assert_called_once_with(test_db, "subs_command")
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_duplicate_reports_existing_subscription(
-        self, mock_create_backup, admin_user, regular_user, admin_service
+        self, mock_create_backup, admin_user, regular_user, admin_service, test_db: DB
     ):
         """Повторное добавление не создает дубль и не делает бэкап."""
-        init_db()
         ensure_player(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,
         )
         poll_template_id = save_poll_template(
+            test_db,
             {"name": "Пятница", "message": "Играем?", "subs": [regular_user.id]}
         )
 
@@ -602,7 +629,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -615,7 +642,7 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=15, message=message))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert template["subs"].count(regular_user.id) == 1
         mock_create_backup.assert_not_called()
@@ -623,16 +650,18 @@ class TestSubsCommand:
         assert "уже есть абонемент" in (method.text or "")
 
     async def test_subs_add_reports_invalid_inputs(
-        self, admin_user, regular_user, admin_service
+        self, admin_user, regular_user, admin_service, test_db: DB
     ):
         """Неверный ID зала, отсутствующий зал и игрок дают понятные ошибки."""
-        init_db()
         ensure_player(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,
         )
-        poll_template_id = save_poll_template({"name": "Пятница", "message": "Играем?"})
+        poll_template_id = save_poll_template(
+            test_db, {"name": "Пятница", "message": "Играем?"}
+        )
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -644,7 +673,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         chat = Chat(id=-1001234567890, type="supergroup")
 
         cases = [
@@ -666,16 +695,18 @@ class TestSubsCommand:
 
     @patch("src.handlers.create_backup")
     async def test_subs_add_as_regular_user_is_ignored(
-        self, mock_create_backup, regular_user, admin_service
+        self, mock_create_backup, regular_user, admin_service, test_db: DB
     ):
         """/subs add недоступен обычному пользователю."""
-        init_db()
         ensure_player(
+            test_db,
             user_id=regular_user.id,
             name=regular_user.username,
             fullname=regular_user.full_name,
         )
-        poll_template_id = save_poll_template({"name": "Пятница", "message": "Играем?"})
+        poll_template_id = save_poll_template(
+            test_db, {"name": "Пятница", "message": "Играем?"}
+        )
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -687,7 +718,7 @@ class TestSubsCommand:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -700,7 +731,7 @@ class TestSubsCommand:
 
         await dp.feed_update(bot, Update(update_id=23, message=message))
 
-        template = get_poll_templates()[0]
+        template = get_poll_templates(test_db)[0]
         assert "subs" in template
         assert regular_user.id not in template["subs"]
         assert not bot.called
@@ -723,6 +754,7 @@ class TestHallCommands:
         mock_create_backup,
         admin_user,
         admin_service,
+        test_db: DB,
     ):
         """Команда /hall off должна выключать зал по id."""
         bot = AsyncMock(spec=Bot)
@@ -743,7 +775,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=10,
@@ -755,12 +787,11 @@ class TestHallCommands:
 
         await dp.feed_update(bot, Update(update_id=10, message=message))
 
-        mock_create_backup.assert_called_once_with("hall_command")
-        mock_save_poll_template.assert_called_once()
-        assert mock_save_poll_template.call_args.kwargs["match_by"] == "id"
-        saved_template = mock_save_poll_template.call_args.args[0]
+        mock_create_backup.assert_called_once_with(test_db, "hall_command")
+        mock_save_poll_template.assert_called_once_with(test_db, ANY, match_by="id")
+        saved_template = mock_save_poll_template.call_args.args[1]
         assert saved_template["enabled"] == 0
-        mock_refresh_scheduler.assert_called_once()
+        mock_refresh_scheduler.assert_called_once_with(ANY, bot, ANY, ANY, db=test_db)
         method = bot.call_args.args[0]
         assert "теперь ⏸️ выключен" in (method.text or "")
 
@@ -776,6 +807,7 @@ class TestHallCommands:
         mock_create_backup,
         admin_user,
         admin_service,
+        test_db: DB,
     ):
         """Команда /hall on должна включать зал по id."""
         bot = AsyncMock(spec=Bot)
@@ -794,7 +826,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=11,
@@ -806,19 +838,23 @@ class TestHallCommands:
 
         await dp.feed_update(bot, Update(update_id=11, message=message))
 
-        mock_create_backup.assert_called_once_with("hall_command")
-        mock_save_poll_template.assert_called_once()
-        assert mock_save_poll_template.call_args.kwargs["match_by"] == "id"
-        saved_template = mock_save_poll_template.call_args.args[0]
+        mock_create_backup.assert_called_once_with(test_db, "hall_command")
+        mock_save_poll_template.assert_called_once_with(test_db, ANY, match_by="id")
+        saved_template = mock_save_poll_template.call_args.args[1]
         assert saved_template["enabled"] == 1
-        mock_refresh_scheduler.assert_called_once()
+        mock_refresh_scheduler.assert_called_once_with(ANY, bot, ANY, ANY, db=test_db)
         method = bot.call_args.args[0]
         assert "теперь активен" in (method.text or "")
 
     @patch("src.handlers.save_poll_template")
     @patch("src.handlers.get_poll_templates")
     async def test_hall_off_requires_numeric_id(
-        self, mock_get_templates, mock_save_poll_template, admin_user, admin_service
+        self,
+        mock_get_templates,
+        mock_save_poll_template,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Команда /hall off должна принимать только ID."""
         bot = AsyncMock(spec=Bot)
@@ -837,7 +873,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=12,
@@ -856,7 +892,12 @@ class TestHallCommands:
     @patch("src.handlers.save_poll_template")
     @patch("src.handlers.get_poll_templates")
     async def test_hall_off_already_disabled(
-        self, mock_get_templates, mock_save_poll_template, admin_user, admin_service
+        self,
+        mock_get_templates,
+        mock_save_poll_template,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Повторное выключение отвечает без сохранения."""
         bot = AsyncMock(spec=Bot)
@@ -875,7 +916,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=13,
@@ -893,7 +934,7 @@ class TestHallCommands:
 
     @patch("src.handlers.get_poll_templates")
     async def test_hall_as_regular_user(
-        self, mock_get_templates, regular_user, admin_service
+        self, mock_get_templates, regular_user, admin_service, test_db: DB
     ):
         """Команда /hall недоступна обычному пользователю."""
         bot = AsyncMock(spec=Bot)
@@ -912,7 +953,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=14,
@@ -927,7 +968,9 @@ class TestHallCommands:
         assert not bot.called
 
     @patch("src.handlers.get_poll_templates")
-    async def test_hall_list(self, mock_get_templates, admin_user, admin_service):
+    async def test_hall_list(
+        self, mock_get_templates, admin_user, admin_service, test_db: DB
+    ):
         """Команда /hall должна показывать список залов."""
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
@@ -952,7 +995,7 @@ class TestHallCommands:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=15,
@@ -982,6 +1025,7 @@ class TestHallCommands:
         mock_create_backup,
         admin_user,
         admin_service,
+        test_db: DB,
     ):
         """Мастер /hall add должен собрать поля и сохранить после подтверждения."""
         bot = AsyncMock(spec=Bot)
@@ -998,7 +1042,7 @@ class TestHallCommands:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         values = [
             "/hall add",
@@ -1048,10 +1092,9 @@ class TestHallCommands:
                 bot, Update(update_id=100, callback_query=callback_query)
             )
 
-        mock_create_backup.assert_called_once_with("hall_command")
-        mock_save_poll_template.assert_called_once()
-        saved_template = mock_save_poll_template.call_args.args[0]
-        assert mock_save_poll_template.call_args.kwargs["match_by"] == "name"
+        mock_create_backup.assert_called_once_with(test_db, "hall_command")
+        mock_save_poll_template.assert_called_once_with(test_db, ANY, match_by="name")
+        saved_template = mock_save_poll_template.call_args.args[1]
         assert saved_template["name"] == "Friday"
         assert saved_template["game_day"] == "fri"
         assert saved_template["game_hour_utc"] == 17
@@ -1060,14 +1103,19 @@ class TestHallCommands:
         assert saved_template["open_hour_utc"] == 16
         assert saved_template["open_minute_utc"] == 0
         assert saved_template["message"] == "Играем в Friday?"
-        mock_refresh_scheduler.assert_called_once()
+        mock_refresh_scheduler.assert_called_once_with(ANY, bot, ANY, ANY, db=test_db)
         mock_edit_text.assert_called_once()
         mock_answer.assert_called_once()
 
     @patch("src.handlers.save_poll_template")
     @patch("src.handlers.get_poll_templates")
     async def test_hall_add_wizard_repeats_invalid_field(
-        self, mock_get_templates, mock_save_poll_template, admin_user, admin_service
+        self,
+        mock_get_templates,
+        mock_save_poll_template,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """При ошибке мастер должен повторять текущий вопрос."""
         bot = AsyncMock(spec=Bot)
@@ -1083,7 +1131,7 @@ class TestHallCommands:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         for update_id, text in [
             (120, "/hall add"),
@@ -1112,7 +1160,12 @@ class TestHallCommands:
     @patch("src.handlers.save_poll_template")
     @patch("src.handlers.get_poll_templates")
     async def test_hall_add_wizard_shows_default_values(
-        self, mock_get_templates, mock_save_poll_template, admin_user, admin_service
+        self,
+        mock_get_templates,
+        mock_save_poll_template,
+        admin_user,
+        admin_service,
+        test_db: DB,
     ):
         """Мастер /hall add должен показывать конкретные дефолты в подсказках."""
         bot = AsyncMock(spec=Bot)
@@ -1128,7 +1181,7 @@ class TestHallCommands:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         async def send(update_id: int, text: str) -> str:
             message = Message(
@@ -1173,6 +1226,7 @@ class TestHallCommands:
         mock_create_backup,
         admin_user,
         admin_service,
+        test_db: DB,
     ):
         """Мастер /hall edit должен сохранять существующий зал по id."""
         bot = AsyncMock(spec=Bot)
@@ -1203,7 +1257,7 @@ class TestHallCommands:
                 "scheduler": MagicMock(),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         values = [
             "/hall edit 3",
@@ -1253,10 +1307,9 @@ class TestHallCommands:
                 bot, Update(update_id=200, callback_query=callback_query)
             )
 
-        mock_create_backup.assert_called_once_with("hall_command")
-        mock_save_poll_template.assert_called_once()
-        assert mock_save_poll_template.call_args.kwargs["match_by"] == "id"
-        saved_template = mock_save_poll_template.call_args.args[0]
+        mock_create_backup.assert_called_once_with(test_db, "hall_command")
+        mock_save_poll_template.assert_called_once_with(test_db, ANY, match_by="id")
+        saved_template = mock_save_poll_template.call_args.args[1]
         assert saved_template["id"] == 3
         assert saved_template["name"] == "Friday"
         assert saved_template["place"] == "New Gym"
@@ -1268,15 +1321,17 @@ class TestHallCommands:
         assert saved_template["message"] == "Old question?"
         assert saved_template["enabled"] == 0
         assert saved_template["subs"] == [123]
-        mock_refresh_scheduler.assert_called_once()
+        mock_refresh_scheduler.assert_called_once_with(ANY, bot, ANY, ANY, db=test_db)
 
-    async def test_schedule_marks_disabled_poll(self, regular_user, admin_service):
+    async def test_schedule_marks_disabled_poll(
+        self, regular_user, admin_service, test_db: DB
+    ):
         """Команда /schedule должна помечать выключенный опрос."""
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -1286,7 +1341,7 @@ class TestHallCommands:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         polls = [
             make_poll_template(
@@ -1321,13 +1376,13 @@ class TestHallCommands:
 class TestChatIdCommand:
     """Тесты для команды /chatid."""
 
-    async def test_chatid_command(self, admin_user, admin_service):
+    async def test_chatid_command(self, admin_user, admin_service, test_db: DB):
         """Тест команды /chatid."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -1337,7 +1392,7 @@ class TestChatIdCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup", title="Test Chat")
         message = MagicMock(spec=Message)
@@ -1353,20 +1408,21 @@ class TestChatIdCommand:
 @pytest.mark.asyncio
 class TestGuestCommand:
     async def test_guest_add_by_username_marks_player(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(111, "guest_user", "Guest User")
+        ensure_player(test_db, 111, "guest_user", "Guest User")
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=1,
@@ -1377,26 +1433,27 @@ class TestGuestCommand:
         )
         await dp.feed_update(bot, Update(update_id=1, message=message))
 
-        player = get_player_info(111)
+        player = get_player_info(test_db, 111)
         assert player is not None
         assert player["is_guest"] is True
 
     async def test_guest_remove_by_id_clears_player(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(112, "guest_user2", "Guest User 2")
-        set_player_guest(112, True)
+        ensure_player(test_db, 112, "guest_user2", "Guest User 2")
+        set_player_guest(test_db, 112, True)
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=1,
@@ -1407,26 +1464,27 @@ class TestGuestCommand:
         )
         await dp.feed_update(bot, Update(update_id=2, message=message))
 
-        player = get_player_info(112)
+        player = get_player_info(test_db, 112)
         assert player is not None
         assert player["is_guest"] is False
 
     async def test_guest_list_shows_manual_guest(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(113, "guest_user3", "Guest User 3")
-        set_player_guest(113, True)
+        ensure_player(test_db, 113, "guest_user3", "Guest User 3")
+        set_player_guest(test_db, 113, True)
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=1,
@@ -1441,21 +1499,22 @@ class TestGuestCommand:
         assert "Guest User 3" in (method.text or "")
 
     async def test_guest_ambiguous_search_shows_keyboard(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(114, "same_one", "Same Player")
-        ensure_player(115, "same_two", "Same Player Two")
+        ensure_player(test_db, 114, "same_one", "Same Player")
+        ensure_player(test_db, 115, "same_two", "Same Player Two")
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=1,
@@ -1471,20 +1530,21 @@ class TestGuestCommand:
         assert method.reply_markup is not None
 
     async def test_guest_regular_user_ignored(
-        self, regular_user, admin_service, temp_db
+        self, regular_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(116, "guest_user4", "Guest User 4")
+        ensure_player(test_db, 116, "guest_user4", "Guest User 4")
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = Message(
             message_id=1,
@@ -1495,7 +1555,7 @@ class TestGuestCommand:
         )
         await dp.feed_update(bot, Update(update_id=5, message=message))
 
-        player = get_player_info(116)
+        player = get_player_info(test_db, 116)
         assert player is not None
         assert player["is_guest"] is False
         assert not bot.called
@@ -1505,13 +1565,15 @@ class TestGuestCommand:
 class TestPollAnswerHandler:
     """Тесты для обработчика ответов на опросы."""
 
-    async def test_poll_answer_handler_adds_voter(self, admin_user, admin_service):
+    async def test_poll_answer_handler_adds_voter(
+        self, admin_user, admin_service, test_db: DB
+    ):
         """Тест добавления голосующего при ответе 'Да'."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -1521,7 +1583,7 @@ class TestPollAnswerHandler:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         # Создаём опрос в сервисе
         from src.poll import PollData
@@ -1543,23 +1605,24 @@ class TestPollAnswerHandler:
         assert poll_service.has_poll("test_poll_id")
 
     async def test_poll_answer_marks_left_user_as_guest(
-        self, regular_user, admin_service, temp_db
+        self, regular_user, admin_service, test_db: DB
     ):
-        init_db()
         bot = AsyncMock(spec=Bot)
         bot.get_chat_member.return_value = MagicMock(status="left")
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.create_update_task = MagicMock()
         poll_service.cancel_update_task = MagicMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         poll_service._poll_data["guest-poll"] = PollData(
             chat_id=-1001234567890,
             poll_msg_id=1,
@@ -1586,23 +1649,24 @@ class TestPollAnswerHandler:
         assert data.yes_voters[0].is_guest is True
 
     async def test_poll_answer_keeps_member_as_non_guest(
-        self, regular_user, admin_service, temp_db
+        self, regular_user, admin_service, test_db: DB
     ):
-        init_db()
         bot = AsyncMock(spec=Bot)
         bot.get_chat_member.return_value = MagicMock(status="member")
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.create_update_task = MagicMock()
         poll_service.cancel_update_task = MagicMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         poll_service._poll_data["member-poll"] = PollData(
             chat_id=-1001234567890,
             poll_msg_id=1,
@@ -1629,25 +1693,28 @@ class TestPollAnswerHandler:
         assert data.yes_voters[0].is_guest is False
 
     async def test_poll_answer_uses_manual_guest_on_membership_error(
-        self, regular_user, admin_service, temp_db
+        self, regular_user, admin_service, test_db: DB
     ):
-        init_db()
-        ensure_player(regular_user.id, regular_user.username, regular_user.full_name)
-        set_player_guest(regular_user.id, True)
+        ensure_player(
+            test_db, regular_user.id, regular_user.username, regular_user.full_name
+        )
+        set_player_guest(test_db, regular_user.id, True)
         bot = AsyncMock(spec=Bot)
         bot.get_chat_member.side_effect = OSError("network")
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.create_update_task = MagicMock()
         poll_service.cancel_update_task = MagicMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         poll_service._poll_data["fallback-poll"] = PollData(
             chat_id=-1001234567890,
             poll_msg_id=1,
@@ -1677,17 +1744,17 @@ class TestPollAnswerHandler:
 @pytest.mark.asyncio
 class TestMonthlyAndStatsHandlers:
     async def test_game_skip_commands(
-        self, admin_user, regular_user, admin_service, temp_db
+        self, admin_user, regular_user, admin_service, test_db: DB
     ):
-        hall_id = save_poll_template({"name": "Академия", "message": "Игра?"})
+        hall_id = save_poll_template(test_db, {"name": "Академия", "message": "Игра?"})
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher(
             admin_service=admin_service,
             scheduler=MagicMock(),
             bot_state_service=MagicMock(),
-            poll_service=PollService(),
+            poll_service=PollService(test_db),
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         async def send(text, user=admin_user):
             message = Message(
@@ -1704,29 +1771,31 @@ class TestMonthlyAndStatsHandlers:
             await send("/cancel_game 2099-02-30")
             await send("/cancel_game 2099-01-01 9999")
             await send("/cancel_game 2000-01-01")
-            assert get_game_skips() == []
+            assert get_game_skips(test_db) == []
             with patch(
                 "src.handlers.get_monthly_game_by_target_month",
                 return_value={"status": "closed"},
             ):
                 await send(f"/cancel_game 2099-01-01 {hall_id}")
             assert "Списания не изменены" in bot.call_args.args[0].text
-            assert get_game_skips() == [("2099-01-01", hall_id)]
+            assert get_game_skips(test_db) == [("2099-01-01", hall_id)]
             await send("/cancel_game")
             assert "2099-01-01 — Академия" in bot.call_args.args[0].text
             await send(f"/unskip 2099-01-01 {hall_id}")
-            assert get_game_skips() == []
+            assert get_game_skips(test_db) == []
             await send("/cancel_game 2099-01-01")
             await send("/cancel_game 2099-01-01")
-            assert get_game_skips() == [("2099-01-01", None)]
+            assert get_game_skips(test_db) == [("2099-01-01", None)]
             await send("/unskip 2099-01-01")
-            assert get_game_skips() == []
+            assert get_game_skips(test_db) == []
             assert refresh.call_count == 4
+            assert all(call.kwargs["db"] is test_db for call in refresh.call_args_list)
 
     async def test_hall_payment_rechecks_game_skips(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
         hall_id = save_poll_template(
+            test_db,
             {
                 "name": "Академия",
                 "message": "Игра?",
@@ -1736,7 +1805,7 @@ class TestMonthlyAndStatsHandlers:
         )
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher(admin_service=admin_service)
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         callback = CallbackQuery(
             id="pay",
             from_user=admin_user,
@@ -1748,21 +1817,21 @@ class TestMonthlyAndStatsHandlers:
                 chat=Chat(id=-1001234567890, type="supergroup"),
             ),
         )
-        add_game_skip("2027-01-01", hall_id)
+        add_game_skip(test_db, "2027-01-01", hall_id)
         with patch(
             "src.handlers.record_hall_payment_atomic", return_value="success"
         ) as pay:
             await dp.feed_update(bot, Update(update_id=1, callback_query=callback))
-        pay.assert_called_once_with(admin_user.id, hall_id, "2027-01", 6000, "Академия")
+        pay.assert_called_once_with(
+            test_db, admin_user.id, hall_id, "2027-01", 6000, "Академия"
+        )
 
     async def test_open_monthly_uses_poll_service_open_method(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
-
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.build_monthly_subscription_poll_spec = MagicMock(
             return_value=MagicMock()
         )
@@ -1772,11 +1841,13 @@ class TestMonthlyAndStatsHandlers:
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -1799,21 +1870,22 @@ class TestMonthlyAndStatsHandlers:
         )
 
     async def test_open_monthly_requires_explicit_valid_target_month(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.open_monthly_subscription_poll = AsyncMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         chat = Chat(id=-1001234567890, type="supergroup")
 
         for update_id, text in enumerate(
@@ -1832,10 +1904,10 @@ class TestMonthlyAndStatsHandlers:
         poll_service.open_monthly_subscription_poll.assert_not_awaited()
 
     async def test_open_monthly_rejects_duplicate_target_month(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, test_db: DB
     ):
-        init_db()
         create_game(
+            test_db,
             poll_id="monthly-existing",
             kind="monthly_subscription",
             status="closed",
@@ -1849,16 +1921,18 @@ class TestMonthlyAndStatsHandlers:
         )
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.open_monthly_subscription_poll = AsyncMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
         message = Message(
             message_id=1,
             date=datetime.now(),
@@ -1873,10 +1947,10 @@ class TestMonthlyAndStatsHandlers:
 
     @pytest.mark.parametrize("completed", [True, False], ids=["closed", "invalid-votes"])
     async def test_close_monthly_uses_open_monthly_game(
-        self, admin_user, admin_service, temp_db, completed
+        self, admin_user, admin_service, test_db: DB, completed
     ):
-        init_db()
         create_game(
+            test_db,
             poll_id="monthly-1",
             kind="monthly_subscription",
             status="open",
@@ -1890,18 +1964,20 @@ class TestMonthlyAndStatsHandlers:
 
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
-        poll_service = PollService()
+        poll_service = PollService(test_db)
         poll_service.close_poll = AsyncMock(return_value=completed)
         scheduler = MagicMock()
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
                 "poll_service": poll_service,
                 "scheduler": scheduler,
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -1927,13 +2003,14 @@ class TestMonthlyAndStatsHandlers:
             bot,
             dp.workflow_data["bot_state_service"],
             poll_service,
+            db=test_db,
         )
 
-    async def test_stats_summary_command(self, admin_user, admin_service, temp_db):
-        init_db()
-        save_poll_template({"name": "Пятница", "message": "Игра"})
+    async def test_stats_summary_command(self, admin_user, admin_service, test_db: DB):
+        save_poll_template(test_db, {"name": "Пятница", "message": "Игра"})
         template_id = 1
         create_game(
+            test_db,
             poll_id="regular-1",
             kind="regular",
             status="open",
@@ -1945,7 +2022,10 @@ class TestMonthlyAndStatsHandlers:
             opened_at="2026-03-01T10:00:00+00:00",
         )
         close_game(
-            "regular-1", closed_at="2026-03-02T10:00:00+00:00", final_message_id=2
+            test_db,
+            "regular-1",
+            closed_at="2026-03-02T10:00:00+00:00",
+            final_message_id=2,
         )
 
         bot = AsyncMock(spec=Bot)
@@ -1953,11 +2033,13 @@ class TestMonthlyAndStatsHandlers:
         dp.workflow_data.update(
             {
                 "admin_service": admin_service,
-                "bot_state_service": BotStateService(default_chat_id=-1001234567890),
-                "poll_service": PollService(),
+                "bot_state_service": BotStateService(
+                    test_db, default_chat_id=-1001234567890
+                ),
+                "poll_service": PollService(test_db),
             }
         )
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         chat = Chat(id=-1001234567890, type="supergroup")
         message = Message(
@@ -1971,13 +2053,15 @@ class TestMonthlyAndStatsHandlers:
         method = bot.call_args.args[0]
         assert "Статистика" in (method.text or "")
 
-    async def test_poll_answer_handler_removes_voter(self, admin_user, admin_service):
+    async def test_poll_answer_handler_removes_voter(
+        self, admin_user, admin_service, test_db: DB
+    ):
         """Тест удаления голосующего при ответе 'Нет'."""
         bot = MagicMock(spec=Bot)
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -1987,7 +2071,7 @@ class TestMonthlyAndStatsHandlers:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         # Создаём опрос в сервисе с уже проголосовавшим пользователем
         from src.poll import PollData, VoterInfo
@@ -2013,14 +2097,16 @@ class TestMonthlyAndStatsHandlers:
 class TestRefreshAdminsCommand:
     """Тесты для команды /refresh_admins."""
 
-    async def test_refresh_admins_as_admin(self, admin_user, admin_service):
+    async def test_refresh_admins_as_admin(
+        self, admin_user, admin_service, test_db: DB
+    ):
         """Тест команды /refresh_admins от администратора."""
         bot = MagicMock(spec=Bot)
         bot.get_chat_administrators = AsyncMock(return_value=[])
         dp = Dispatcher()
 
-        bot_state_service = BotStateService(default_chat_id=-1001234567890)
-        poll_service = PollService()
+        bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
+        poll_service = PollService(test_db)
 
         dp.workflow_data.update(
             {
@@ -2030,7 +2116,7 @@ class TestRefreshAdminsCommand:
             }
         )
 
-        register_handlers(dp, bot)
+        register_handlers(dp, bot, test_db)
 
         message = MagicMock(spec=Message)
         message.from_user = admin_user

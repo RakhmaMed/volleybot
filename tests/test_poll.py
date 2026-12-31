@@ -9,24 +9,20 @@ import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramMigrateToChat
 from aiogram.methods import SendPoll
-
-from src.config import MAX_PLAYERS, MIN_PLAYERS, RESERVE_PLAYERS
 from src.db import (
-    POLL_STATE_KEY,
-    _connect,
     add_game_skip,
     close_game,
     create_game,
     ensure_player,
     get_game,
     get_player_balance,
-    init_db,
-    load_state,
     save_game_participants,
     save_poll_template,
-    save_state,
     update_player_balance,
 )
+
+from src.config import MAX_PLAYERS, MIN_PLAYERS, RESERVE_PLAYERS
+from src.db2 import DB
 from src.poll import (
     PollData,
     VoterInfo,
@@ -40,6 +36,7 @@ from tests.poll_templates import make_poll_template
 
 
 def _build_roster(
+    test_db: DB,
     yes_voters: list[VoterInfo],
     *,
     subs: list[int] | None = None,
@@ -47,6 +44,7 @@ def _build_roster(
     now: Any | None = None,
 ) -> Any:
     return build_regular_poll_roster(
+        test_db,
         PollData(
             kind="regular",
             chat_id=1,
@@ -88,8 +86,9 @@ def test_sort_voters_by_subscription():
     assert [v.id for v in sorted_voters] == [2, 3, 1]
 
 
-def test_build_regular_poll_roster_applies_14h_subscription_priority():
+def test_build_regular_poll_roster_applies_14h_subscription_priority(test_db: DB):
     roster = _build_roster(
+        test_db,
         [
             VoterInfo(
                 id=1,
@@ -111,8 +110,9 @@ def test_build_regular_poll_roster_applies_14h_subscription_priority():
     assert roster.entries[0].has_subscription_priority is True
 
 
-def test_build_regular_poll_roster_ignores_subscriber_priority_after_14h():
+def test_build_regular_poll_roster_ignores_subscriber_priority_after_14h(test_db: DB):
     roster = _build_roster(
+        test_db,
         [
             VoterInfo(
                 id=1,
@@ -134,7 +134,9 @@ def test_build_regular_poll_roster_ignores_subscriber_priority_after_14h():
     assert roster.entries[1].has_subscription_priority is False
 
 
-def test_build_regular_poll_roster_keeps_early_subscriber_place_after_window():
+def test_build_regular_poll_roster_keeps_early_subscriber_place_after_window(
+    test_db: DB,
+):
     data = PollData(
         kind="regular",
         chat_id=1,
@@ -157,15 +159,16 @@ def test_build_regular_poll_roster_keeps_early_subscriber_place_after_window():
         subs=[2],
     )
 
-    first_roster = build_regular_poll_roster(data)
-    second_roster = build_regular_poll_roster(data)
+    first_roster = build_regular_poll_roster(test_db, data)
+    second_roster = build_regular_poll_roster(test_db, data)
 
     assert [entry.player_id for entry in first_roster.entries] == [2, 1]
     assert [entry.player_id for entry in second_roster.entries] == [2, 1]
 
 
-def test_build_regular_poll_roster_keeps_guests_in_reserve_before_9_msk():
+def test_build_regular_poll_roster_keeps_guests_in_reserve_before_9_msk(test_db: DB):
     roster = _build_roster(
+        test_db,
         [
             VoterInfo(id=1, name="Member", update_id=1),
             VoterInfo(id=2, name="Guest", update_id=2, is_guest=True),
@@ -181,8 +184,9 @@ def test_build_regular_poll_roster_keeps_guests_in_reserve_before_9_msk():
     assert guest.sort_order == MAX_PLAYERS + 1
 
 
-def test_build_regular_poll_roster_lets_guests_fill_main_after_9_msk():
+def test_build_regular_poll_roster_lets_guests_fill_main_after_9_msk(test_db: DB):
     roster = _build_roster(
+        test_db,
         [
             VoterInfo(id=1, name="Member", update_id=1),
             VoterInfo(id=2, name="Guest", update_id=2, is_guest=True),
@@ -195,8 +199,11 @@ def test_build_regular_poll_roster_lets_guests_fill_main_after_9_msk():
     assert roster.entries[1].is_guest is True
 
 
-def test_build_regular_poll_roster_guest_subscriber_does_not_beat_group_member():
+def test_build_regular_poll_roster_guest_subscriber_does_not_beat_group_member(
+    test_db: DB,
+):
     roster = _build_roster(
+        test_db,
         [
             VoterInfo(id=1, name="Member", update_id=2),
             VoterInfo(id=2, name="Guest Subscriber", update_id=1, is_guest=True),
@@ -209,10 +216,11 @@ def test_build_regular_poll_roster_guest_subscriber_does_not_beat_group_member()
     assert [entry.player_id for entry in roster.entries] == [1, 2]
 
 
-def test_build_regular_poll_roster_guests_wait_when_group_has_18_players():
+def test_build_regular_poll_roster_guests_wait_when_group_has_18_players(test_db: DB):
     voters = [VoterInfo(id=i, name=f"Member {i}", update_id=i) for i in range(1, 19)]
     voters.append(VoterInfo(id=100, name="Guest", update_id=1, is_guest=True))
     roster = _build_roster(
+        test_db,
         voters,
         opened_at="2026-04-01T16:00:00+00:00",
         now=datetime.fromisoformat("2026-04-02T06:00:00+00:00"),
@@ -226,33 +234,33 @@ def test_build_regular_poll_roster_guests_wait_when_group_has_18_players():
 class TestPollService:
     """Тесты для PollService."""
 
-    def test_poll_service_initialization(self):
+    def test_poll_service_initialization(self, test_db: DB):
         """Тест инициализации сервиса."""
-        service = PollService()
+        service = PollService(test_db)
         assert not service.has_active_polls()
         assert service.get_all_polls() == {}
 
-    def test_poll_service_has_poll(self):
+    def test_poll_service_has_poll(self, test_db: DB):
         """Тест проверки существования опроса."""
-        service = PollService()
+        service = PollService(test_db)
         service._poll_data["test_id"] = PollData(
             chat_id=123, poll_msg_id=456, yes_voters=[], subs=[]
         )
         assert service.has_poll("test_id")
         assert not service.has_poll("nonexistent")
 
-    def test_poll_service_get_poll_data(self):
+    def test_poll_service_get_poll_data(self, test_db: DB):
         """Тест получения данных опроса."""
-        service = PollService()
+        service = PollService(test_db)
         poll_data = PollData(chat_id=123, poll_msg_id=456, yes_voters=[], subs=[])
         service._poll_data["test_id"] = poll_data
 
         assert service.get_poll_data("test_id") == poll_data
         assert service.get_poll_data("nonexistent") is None
 
-    def test_poll_service_delete_poll(self):
+    def test_poll_service_delete_poll(self, test_db: DB):
         """Тест удаления опроса."""
-        service = PollService()
+        service = PollService(test_db)
         service._poll_data["test_id"] = PollData(
             chat_id=123, poll_msg_id=456, yes_voters=[], subs=[]
         )
@@ -263,9 +271,9 @@ class TestPollService:
         assert not service.has_poll("test_id")
         assert "test_id" not in service._update_tasks
 
-    def test_poll_service_clear_all_polls(self):
+    def test_poll_service_clear_all_polls(self, test_db: DB):
         """Тест очистки всех опросов."""
-        service = PollService()
+        service = PollService(test_db)
         service._poll_data["poll1"] = PollData(
             chat_id=123, poll_msg_id=456, yes_voters=[], subs=[]
         )
@@ -280,9 +288,11 @@ class TestPollService:
 
     @pytest.mark.asyncio
     @patch("src.utils.asyncio.sleep", new_callable=AsyncMock)
-    async def test_safe_send_message_retries_on_network_error(self, mock_sleep):
+    async def test_safe_send_message_retries_on_network_error(
+        self, mock_sleep, test_db: DB
+    ):
         """Фоновая отправка сообщения должна ретраиться после сетевого сбоя."""
-        service = PollService()
+        service = PollService(test_db)
         bot = AsyncMock(spec=Bot)
         bot.send_message = AsyncMock(
             side_effect=[OSError("temporary network issue"), MagicMock(message_id=42)]
@@ -300,9 +310,9 @@ class TestPollService:
         assert bot.send_message.await_count == 2
         mock_sleep.assert_awaited_once()
 
-    def test_poll_service_update_voters(self):
+    def test_poll_service_update_voters(self, test_db: DB):
         """Тест обновления raw-списка голосующих."""
-        service = PollService()
+        service = PollService(test_db)
         service._poll_data["test_id"] = PollData(
             chat_id=123,
             poll_msg_id=456,
@@ -337,9 +347,9 @@ class TestPollService:
         assert len(result) == 1
         assert result[0].id == 1
 
-    def test_resolve_target_month_prefers_saved_value(self):
+    def test_resolve_target_month_prefers_saved_value(self, test_db: DB):
         """Проверяет, что фиксированный target_month имеет приоритет над fallback-логикой."""
-        service = PollService()
+        service = PollService(test_db)
         data = PollData(
             kind="monthly_subscription",
             chat_id=1,
@@ -350,9 +360,9 @@ class TestPollService:
         )
         assert service._resolve_target_month(data) == "2026-04"
 
-    def test_resolve_target_month_uses_opened_at_next_month(self):
+    def test_resolve_target_month_uses_opened_at_next_month(self, test_db: DB):
         """Проверяет fallback: target_month вычисляется как следующий месяц от opened_at."""
-        service = PollService()
+        service = PollService(test_db)
         data = PollData(
             kind="monthly_subscription",
             chat_id=1,
@@ -363,12 +373,12 @@ class TestPollService:
         )
         assert service._resolve_target_month(data) == "2026-02"
 
-    def test_build_regular_poll_spec_uses_current_db_values(self, temp_db):
+    def test_build_regular_poll_spec_uses_current_db_values(self, test_db: DB):
         """Spec обычного опроса должен собираться из актуальных данных шаблона."""
-        init_db()
-        ensure_player(10, "user10")
-        ensure_player(20, "user20")
+        ensure_player(test_db, 10, "user10")
+        ensure_player(test_db, 20, "user20")
         save_poll_template(
+            test_db,
             {
                 "name": "Пятница",
                 "message": "Играем в пятницу?",
@@ -380,7 +390,7 @@ class TestPollService:
             }
         )
 
-        service = PollService()
+        service = PollService(test_db)
         spec = service.build_regular_poll_spec(1)
 
         assert spec is not None
@@ -393,9 +403,10 @@ class TestPollService:
         assert spec.cost_per_game_snapshot == 1800
         assert spec.poll_template_id == 1
 
-    def test_monthly_poll_omits_hall_without_remaining_games(self, temp_db):
+    def test_monthly_poll_omits_hall_without_remaining_games(self, test_db: DB):
 
         hall = save_poll_template(
+            test_db,
             {
                 "name": "Пятница",
                 "message": "Игра?",
@@ -404,14 +415,16 @@ class TestPollService:
             }
         )
         for day in (1, 8, 15, 22, 29):
-            add_game_skip(f"2027-01-{day:02}", hall)
-        service = PollService()
+            add_game_skip(test_db, f"2027-01-{day:02}", hall)
+        service = PollService(test_db)
         assert service.build_monthly_subscription_poll_spec("2027-01") is None
         assert service.build_monthly_subscription_poll_spec("2027-02") is not None
 
-    def test_build_monthly_subscription_poll_spec_filters_paid_enabled_polls(self):
+    def test_build_monthly_subscription_poll_spec_filters_paid_enabled_polls(
+        self, test_db: DB
+    ):
         """Spec месячного опроса должен включать только enabled платные залы."""
-        service = PollService()
+        service = PollService(test_db)
 
         with (
             patch(
@@ -449,9 +462,11 @@ class TestPollService:
         assert spec.option_poll_names == ("Понедельник", None)
         assert spec.target_month_snapshot == "2026-05"
 
-    def test_build_monthly_subscription_poll_spec_uses_explicit_target_month(self):
+    def test_build_monthly_subscription_poll_spec_uses_explicit_target_month(
+        self, test_db: DB
+    ):
         """Явный месяц не должен пересчитываться относительно текущей даты."""
-        service = PollService()
+        service = PollService(test_db)
 
         with (
             patch(
@@ -475,16 +490,20 @@ class TestPollService:
         assert spec.question.startswith("Абонемент на 2026-09.\n")
         get_next_month.assert_not_called()
 
-    def test_build_monthly_subscription_poll_spec_rejects_invalid_target_month(self):
+    def test_build_monthly_subscription_poll_spec_rejects_invalid_target_month(
+        self, test_db: DB
+    ):
         """Явный месяц должен строго соответствовать календарному YYYY-MM."""
-        service = PollService()
+        service = PollService(test_db)
 
         with pytest.raises(ValueError, match="YYYY-MM"):
             service.build_monthly_subscription_poll_spec("2026-13")
 
-    def test_build_monthly_subscription_poll_spec_returns_none_without_paid_polls(self):
+    def test_build_monthly_subscription_poll_spec_returns_none_without_paid_polls(
+        self, test_db: DB
+    ):
         """Если нет enabled платных залов, monthly spec не строится."""
-        service = PollService()
+        service = PollService(test_db)
 
         with patch(
             "src.services.poll_service.get_poll_templates",
@@ -494,13 +513,12 @@ class TestPollService:
 
 
 @pytest.mark.asyncio
-async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
+async def test_close_monthly_subscription_uses_fixed_target_month(test_db: DB):
     """
     Проверяет, что при закрытии monthly poll используется зафиксированный target_month,
     а не текущая дата на момент закрытия.
     """
-    init_db()
-    service = PollService()
+    service = PollService(test_db)
     data = PollData(
         kind="monthly_subscription",
         chat_id=-1001234567890,
@@ -548,7 +566,7 @@ async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
     # 3-й позиционный аргумент calculate_subscription — это target_month.
     assert args[2] == "2026-02"
     assert [p["name"] for p in args[0]] == ["Пятница"]
-    save_template.assert_called_once_with(args[0][0])
+    save_template.assert_called_once_with(test_db, args[0][0])
     assert args[0][0]["subs"] == [101]
     assert "Комбо" not in mock_bot.send_message.call_args.kwargs["text"]
 
@@ -574,9 +592,9 @@ class TestSendPollSpec:
             target_month_snapshot=None,
         )
 
-    async def test_send_poll_spec_when_bot_disabled(self, mock_bot):
+    async def test_send_poll_spec_when_bot_disabled(self, test_db: DB, mock_bot):
         """Тест отправки spec при выключенном боте."""
-        service = PollService()
+        service = PollService(test_db)
 
         result = await service.send_poll_spec(
             mock_bot,
@@ -588,11 +606,12 @@ class TestSendPollSpec:
         assert result == -1001234567890
         mock_bot.send_poll.assert_not_called()
 
-    async def test_send_poll_spec_success(self, mock_bot, temp_db):
+    async def test_send_poll_spec_success(self, mock_bot, test_db: DB):
         """Тест успешной отправки spec опроса."""
-        service = PollService()
-        init_db()
-        save_poll_template({"name": "Template", "message": "Template question"})
+        service = PollService(test_db)
+        save_poll_template(
+            test_db, {"name": "Template", "message": "Template question"}
+        )
 
         mock_poll_message = MagicMock()
         mock_poll_message.poll.id = "test_poll_id"
@@ -618,7 +637,7 @@ class TestSendPollSpec:
         assert poll_data is not None
         assert poll_data.yes_voters == []
         assert poll_data.subs == [11, 22]
-        game = get_game("test_poll_id")
+        game = get_game(test_db, "test_poll_id")
         assert game is not None
         assert game["poll_message_id"] == 123
         assert game["info_message_id"] == 124
@@ -628,9 +647,9 @@ class TestSendPollSpec:
         assert game["cost_per_game_snapshot"] == 1800
         assert json.loads(game["options_json"]) == ["Да", "Нет"]
 
-    async def test_send_poll_spec_handles_migration(self, mock_bot, temp_db):
+    async def test_send_poll_spec_handles_migration(self, mock_bot, test_db: DB):
         """Тест обработки миграции группы в супергруппу."""
-        service = PollService()
+        service = PollService(test_db)
 
         new_chat_id = -1009876543210
         migration_error = TelegramMigrateToChat(
@@ -656,11 +675,11 @@ class TestSendPollSpec:
         assert result == new_chat_id
         mock_bot.send_message.assert_called_once()
 
-    async def test_send_poll_spec_handles_general_error(self, mock_bot, temp_db):
+    async def test_send_poll_spec_handles_general_error(self, mock_bot, test_db: DB):
         """Тест обработки общей ошибки при отправке spec."""
         from aiogram.exceptions import TelegramAPIError
 
-        service = PollService()
+        service = PollService(test_db)
 
         mock_bot.send_poll = AsyncMock(
             side_effect=TelegramAPIError(method=MagicMock(), message="Network error")
@@ -687,9 +706,11 @@ class TestSendPollSpec:
                 in (mock_bot.send_message.call_args.kwargs["text"])
             )
 
-    async def test_send_poll_spec_notifies_admin_when_db_save_fails(self, mock_bot):
+    async def test_send_poll_spec_notifies_admin_when_db_save_fails(
+        self, test_db: DB, mock_bot
+    ):
         """При сбое create_game бот оставляет poll в чате и уведомляет админа."""
-        service = PollService()
+        service = PollService(test_db)
 
         mock_poll_message = MagicMock()
         mock_poll_message.poll.id = "test_poll_id"
@@ -719,13 +740,15 @@ class TestSendPollSpec:
         assert "не сохранился в БД" in admin_call.kwargs["text"]
         assert "test_poll_id" in admin_call.kwargs["text"]
 
-    async def test_open_regular_poll_uses_fresh_subscriptions(self, mock_bot, temp_db):
+    async def test_open_regular_poll_uses_fresh_subscriptions(
+        self, mock_bot, test_db: DB
+    ):
         """open_regular_poll должен брать subs из БД в момент открытия."""
-        init_db()
-        ensure_player(1, "user1")
-        ensure_player(2, "user2")
-        ensure_player(3, "user3")
+        ensure_player(test_db, 1, "user1")
+        ensure_player(test_db, 2, "user2")
+        ensure_player(test_db, 3, "user3")
         save_poll_template(
+            test_db,
             {
                 "name": "Пятница",
                 "message": "Старый текст",
@@ -734,6 +757,7 @@ class TestSendPollSpec:
             }
         )
         save_poll_template(
+            test_db,
             {
                 "name": "Пятница",
                 "message": "Новый текст",
@@ -742,7 +766,7 @@ class TestSendPollSpec:
             }
         )
 
-        service = PollService()
+        service = PollService(test_db)
         with patch.object(
             service,
             "send_poll_spec",
@@ -769,9 +793,9 @@ class TestSendPollSpec:
 class TestUpdatePlayersList:
     """Тесты для функции update_players_list."""
 
-    async def test_update_players_list_empty(self, mock_bot):
+    async def test_update_players_list_empty(self, test_db: DB, mock_bot):
         """Тест обновления списка при отсутствии голосов."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -792,9 +816,9 @@ class TestUpdatePlayersList:
         call_args = mock_bot.edit_message_text.call_args
         assert "⏳ Идёт сбор голосов..." in call_args.kwargs["text"]
 
-    async def test_update_players_list_less_than_required(self, mock_bot):
+    async def test_update_players_list_less_than_required(self, test_db: DB, mock_bot):
         """Тест обновления списка при недостаточном количестве игроков."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         voters: list[VoterInfo] = [
             VoterInfo(id=1, name="@user1"),
@@ -822,18 +846,15 @@ class TestUpdatePlayersList:
         assert "@user2" in call_args.kwargs["text"]
 
     async def test_update_players_list_links_player_without_username(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
         """Игрок без username должен выводиться ссылкой на профиль по ID."""
-        init_db()
-        with _connect() as conn:
-            conn.execute(
-                "INSERT INTO players (id, name, fullname) VALUES (?, ?, ?)",
-                (11, "Мадя", "Мадя"),
-            )
-            conn.commit()
+        test_db.conn.execute(
+            "INSERT INTO players (id, name, fullname) VALUES (?, ?, ?)",
+            (11, "Мадя", "Мадя"),
+        )
 
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_no_username_link"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -854,9 +875,9 @@ class TestUpdatePlayersList:
         assert '<a href="tg://user?id=11">Мадя</a>' in text
         assert "(@Мадя)" not in text
 
-    async def test_update_players_list_with_reserves(self, mock_bot):
+    async def test_update_players_list_with_reserves(self, test_db: DB, mock_bot):
         """Тест обновления списка с запасными игроками."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         voters: list[VoterInfo] = [
             VoterInfo(id=i, name=f"@user{i}") for i in range(MAX_PLAYERS + 5)
@@ -883,9 +904,11 @@ class TestUpdatePlayersList:
         # Должен использоваться HTML parse_mode
         assert call_args.kwargs.get("parse_mode") == "HTML"
 
-    async def test_update_players_list_skips_if_no_info_msg(self, mock_bot):
+    async def test_update_players_list_skips_if_no_info_msg(
+        self, test_db: DB, mock_bot
+    ):
         """Тест пропуска обновления при отсутствии info_msg_id."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -905,9 +928,11 @@ class TestUpdatePlayersList:
         # Без info_msg_id обновление должно быть пропущено
         mock_bot.edit_message_text.assert_not_called()
 
-    async def test_update_players_list_skips_if_text_unchanged(self, mock_bot):
+    async def test_update_players_list_skips_if_text_unchanged(
+        self, test_db: DB, mock_bot
+    ):
         """Тест пропуска обновления при неизменном тексте."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         text = (
             "⏳ Идёт сбор голосов...\n\n⭐️ — абонемент\n🏐 — донат на мяч\n🙋 — гость"
@@ -935,17 +960,17 @@ class TestUpdatePlayersList:
 class TestClosePoll:
     """Тесты для функции close_poll."""
 
-    async def test_close_poll_no_active_polls(self, mock_bot):
+    async def test_close_poll_no_active_polls(self, test_db: DB, mock_bot):
         """Тест закрытия опроса при отсутствии активных опросов."""
-        service = PollService()
+        service = PollService(test_db)
 
         await service.close_poll(mock_bot, "test_poll_id")
 
         mock_bot.stop_poll.assert_not_called()
 
-    async def test_close_poll_success(self, mock_bot, temp_db):
+    async def test_close_poll_success(self, mock_bot, test_db: DB):
         """Тест успешного закрытия опроса."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         voters: list[VoterInfo] = [VoterInfo(id=1, name="@user1")]
         service._poll_data[poll_id] = PollData(
@@ -972,9 +997,9 @@ class TestClosePoll:
         assert call_args.kwargs["reply_to_message_id"] == 123
         assert not service.has_poll(poll_id)
 
-    async def test_close_poll_with_full_team(self, mock_bot, temp_db):
+    async def test_close_poll_with_full_team(self, mock_bot, test_db: DB):
         """Тест закрытия опроса с полным составом."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         voters: list[VoterInfo] = [
             VoterInfo(id=i, name=f"@user{i}") for i in range(MAX_PLAYERS + 5)
@@ -1004,11 +1029,11 @@ class TestClosePoll:
         assert call_args.kwargs["reply_to_message_id"] == 123
 
     async def test_close_poll_with_booked_warns_players_not_to_come(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
         """Для листа ожидания бот должен явно сообщать, что мест не осталось."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "test_poll_id",
                 "message": "Текст",
@@ -1017,12 +1042,12 @@ class TestClosePoll:
         )
         reserve_id = MAX_PLAYERS + 1
         booked_id = MAX_PLAYERS + RESERVE_PLAYERS + 1
-        ensure_player(reserve_id, f"user{reserve_id}")
-        ensure_player(booked_id, f"user{booked_id}")
-        update_player_balance(reserve_id, 250)
-        update_player_balance(booked_id, 400)
+        ensure_player(test_db, reserve_id, f"user{reserve_id}")
+        ensure_player(test_db, booked_id, f"user{booked_id}")
+        update_player_balance(test_db, reserve_id, 250)
+        update_player_balance(test_db, booked_id, 400)
 
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_poll_id"
         voters: list[VoterInfo] = [
             VoterInfo(id=i, name=f"@user{i}")
@@ -1064,11 +1089,10 @@ class TestClosePoll:
 class TestProcessPaymentDeduction:
     """Тесты для _process_payment_deduction (списание за платный зал)."""
 
-    async def test_poll_not_in_config_skips_deduction(self, mock_bot, temp_db):
+    async def test_poll_not_in_config_skips_deduction(self, mock_bot, test_db: DB):
         """Если опрос не в конфиге шаблонов — списание не выполняется."""
-        init_db()
-        service = PollService()
-        roster = _build_roster([VoterInfo(id=1, name="@user1")])
+        service = PollService(test_db)
+        roster = _build_roster(test_db, [VoterInfo(id=1, name="@user1")])
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
         ) as mock_report:
@@ -1077,50 +1101,50 @@ class TestProcessPaymentDeduction:
             )
         mock_report.assert_not_called()
         # Баланс не должен меняться (игрок мог не быть в БД)
-        data = get_player_balance(1)
+        data = get_player_balance(test_db, 1)
         if data:
             assert data.get("balance", 0) == 0
 
-    async def test_free_poll_skips_deduction(self, mock_bot, temp_db):
+    async def test_free_poll_skips_deduction(self, mock_bot, test_db: DB):
         """Если cost=0 — списание не выполняется."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Бесплатный зал",
                 "message": "Текст",
                 "cost": 0,
             }
         )
-        service = PollService()
-        roster = _build_roster([VoterInfo(id=2, name="@user2")])
+        service = PollService(test_db)
+        roster = _build_roster(test_db, [VoterInfo(id=2, name="@user2")])
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
         ) as mock_report:
             await service._process_payment_deduction(mock_bot, "Бесплатный зал", roster)
         mock_report.assert_not_called()
-        data = get_player_balance(2)
+        data = get_player_balance(test_db, 2)
         if data:
             assert data.get("balance", 0) == 0
 
-    async def test_deducts_balance_using_dict(self, mock_bot, temp_db):
+    async def test_deducts_balance_using_dict(self, mock_bot, test_db: DB):
         """Списывает сумму с игрока; get_player_balance возвращает dict — используется balance."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Платный зал",
                 "message": "Текст",
                 "cost": 150,
             }
         )
-        ensure_player(2, "user2")
-        update_player_balance(2, 500)
-        service = PollService()
-        roster = _build_roster([VoterInfo(id=2, name="@user2")])
+        ensure_player(test_db, 2, "user2")
+        update_player_balance(test_db, 2, 500)
+        service = PollService(test_db)
+        roster = _build_roster(test_db, [VoterInfo(id=2, name="@user2")])
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
         ) as mock_report:
             await service._process_payment_deduction(mock_bot, "Платный зал", roster)
-        data = get_player_balance(2)
+        data = get_player_balance(test_db, 2)
         assert data is not None
         assert data["balance"] == 350
         mock_report.assert_called_once()
@@ -1130,45 +1154,45 @@ class TestProcessPaymentDeduction:
         assert charged[0]["old_balance"] == 500
         assert charged[0]["new_balance"] == 350
 
-    async def test_skips_subscribers(self, mock_bot, temp_db):
+    async def test_skips_subscribers(self, mock_bot, test_db: DB):
         """Игроки из списка подписчиков не списываются."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Зал с подпиской",
                 "message": "Текст",
                 "cost": 100,
             }
         )
-        ensure_player(10, "sub_user")
-        update_player_balance(10, 200)
-        service = PollService()
-        roster = _build_roster([VoterInfo(id=10, name="@sub_user")], subs=[10])
+        ensure_player(test_db, 10, "sub_user")
+        update_player_balance(test_db, 10, 200)
+        service = PollService(test_db)
+        roster = _build_roster(test_db, [VoterInfo(id=10, name="@sub_user")], subs=[10])
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
         ) as mock_report:
             await service._process_payment_deduction(
                 mock_bot, "Зал с подпиской", roster
             )
-        data = get_player_balance(10)
+        data = get_player_balance(test_db, 10)
         assert data is not None
         assert data["balance"] == 200
         _, _, _, charged, subscribed_names = mock_report.call_args[0]
         assert charged == []
         assert any("@sub_user" in name for name in subscribed_names)
 
-    async def test_handles_none_from_get_player_balance(self, mock_bot, temp_db):
+    async def test_handles_none_from_get_player_balance(self, mock_bot, test_db: DB):
         """Если get_player_balance возвращает None — используется 0, исключения нет."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Зал для теста None",
                 "message": "Текст",
                 "cost": 50,
             }
         )
-        service = PollService()
-        roster = _build_roster([VoterInfo(id=99, name="@new_user")])
+        service = PollService(test_db)
+        roster = _build_roster(test_db, [VoterInfo(id=99, name="@new_user")])
         with patch("src.services.poll_service.get_player_balance", return_value=None):
             with patch.object(
                 service, "_send_admin_report", new_callable=AsyncMock
@@ -1182,10 +1206,10 @@ class TestProcessPaymentDeduction:
         assert charged[0]["old_balance"] == 0
         assert charged[0]["new_balance"] == -50
 
-    async def test_skips_booked_players_without_charge(self, mock_bot, temp_db):
+    async def test_skips_booked_players_without_charge(self, mock_bot, test_db: DB):
         """Игроки в листе ожидания не должны списываться автоматически."""
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Платный зал с перебором",
                 "message": "Текст",
@@ -1193,18 +1217,18 @@ class TestProcessPaymentDeduction:
             }
         )
         booked_id = MAX_PLAYERS + RESERVE_PLAYERS + 100
-        ensure_player(1, "user1")
-        ensure_player(booked_id, f"user{booked_id}")
-        update_player_balance(1, 500)
-        update_player_balance(booked_id, 400)
+        ensure_player(test_db, 1, "user1")
+        ensure_player(test_db, booked_id, f"user{booked_id}")
+        update_player_balance(test_db, 1, 500)
+        update_player_balance(test_db, booked_id, 400)
 
-        service = PollService()
+        service = PollService(test_db)
         yes_voters = [
             VoterInfo(id=i, name=f"@user{i}")
             for i in range(1, MAX_PLAYERS + RESERVE_PLAYERS + 1)
         ]
         yes_voters.append(VoterInfo(id=booked_id, name=f"@user{booked_id}"))
-        roster = _build_roster(yes_voters)
+        roster = _build_roster(test_db, yes_voters)
 
         with patch.object(
             service, "_send_admin_report", new_callable=AsyncMock
@@ -1213,8 +1237,8 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный зал с перебором", roster
             )
 
-        charged_player = get_player_balance(1)
-        booked_player = get_player_balance(booked_id)
+        charged_player = get_player_balance(test_db, 1)
+        booked_player = get_player_balance(test_db, booked_id)
 
         assert charged_player is not None
         assert booked_player is not None
@@ -1228,20 +1252,21 @@ class TestProcessPaymentDeduction:
         assert booked_row["balance_after"] is None
         mock_report.assert_called_once()
 
-    async def test_guest_first_four_games_are_free(self, mock_bot, temp_db):
-        init_db()
+    async def test_guest_first_four_games_are_free(self, mock_bot, test_db: DB):
         save_poll_template(
+            test_db,
             {
                 "name": "Платный гостевой зал",
                 "message": "Текст",
                 "cost": 150,
             }
         )
-        ensure_player(200, "guest")
-        update_player_balance(200, 500)
+        ensure_player(test_db, 200, "guest")
+        update_player_balance(test_db, 200, 500)
 
-        service = PollService()
+        service = PollService(test_db)
         roster = _build_roster(
+            test_db,
             [VoterInfo(id=200, name="@guest", is_guest=True)],
             now=datetime.fromisoformat("2026-04-02T06:00:00+00:00"),
         )
@@ -1253,7 +1278,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный гостевой зал", roster
             )
 
-        data = get_player_balance(200)
+        data = get_player_balance(test_db, 200)
         assert data is not None
         assert data["balance"] == 500
         guest_row = next(row for row in finance_rows if row["player_id"] == 200)
@@ -1263,20 +1288,21 @@ class TestProcessPaymentDeduction:
         mock_report.assert_not_called()
 
     async def test_guest_filling_min_players_is_free_after_four_games(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Платный добор",
                 "message": "Текст",
                 "cost": 150,
             }
         )
-        ensure_player(201, "guest201")
-        update_player_balance(201, 500)
+        ensure_player(test_db, 201, "guest201")
+        update_player_balance(test_db, 201, 500)
         for game_index in range(4):
             create_game(
+                test_db,
                 poll_id=f"guest201-{game_index}",
                 kind="regular",
                 status="open",
@@ -1288,11 +1314,13 @@ class TestProcessPaymentDeduction:
                 opened_at="2026-03-01T10:00:00+00:00",
             )
             close_game(
+                test_db,
                 f"guest201-{game_index}",
                 closed_at="2026-03-01T12:00:00+00:00",
                 final_message_id=100 + game_index,
             )
             save_game_participants(
+                test_db,
                 f"guest201-{game_index}",
                 [
                     {
@@ -1305,8 +1333,9 @@ class TestProcessPaymentDeduction:
                 ],
             )
 
-        service = PollService()
+        service = PollService(test_db)
         roster = _build_roster(
+            test_db,
             [VoterInfo(id=201, name="@guest201", is_guest=True)],
             now=datetime.fromisoformat("2026-04-02T06:00:00+00:00"),
         )
@@ -1318,7 +1347,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный добор", roster
             )
 
-        data = get_player_balance(201)
+        data = get_player_balance(test_db, 201)
         assert data is not None
         assert data["balance"] == 500
         guest_row = next(row for row in finance_rows if row["player_id"] == 201)
@@ -1326,20 +1355,21 @@ class TestProcessPaymentDeduction:
         mock_report.assert_not_called()
 
     async def test_guest_after_four_games_outside_min_players_is_charged(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
-        init_db()
         save_poll_template(
+            test_db,
             {
                 "name": "Платный полный зал",
                 "message": "Текст",
                 "cost": 150,
             }
         )
-        ensure_player(202, "guest202")
-        update_player_balance(202, 500)
+        ensure_player(test_db, 202, "guest202")
+        update_player_balance(test_db, 202, 500)
         for game_index in range(4):
             create_game(
+                test_db,
                 poll_id=f"guest202-{game_index}",
                 kind="regular",
                 status="open",
@@ -1351,11 +1381,13 @@ class TestProcessPaymentDeduction:
                 opened_at="2026-03-01T10:00:00+00:00",
             )
             close_game(
+                test_db,
                 f"guest202-{game_index}",
                 closed_at="2026-03-01T12:00:00+00:00",
                 final_message_id=100 + game_index,
             )
             save_game_participants(
+                test_db,
                 f"guest202-{game_index}",
                 [
                     {
@@ -1367,12 +1399,13 @@ class TestProcessPaymentDeduction:
                 ],
             )
 
-        service = PollService()
+        service = PollService(test_db)
         voters = [
             VoterInfo(id=i, name=f"@member{i}") for i in range(1, MIN_PLAYERS + 1)
         ]
         voters.append(VoterInfo(id=202, name="@guest202", is_guest=True))
         roster = _build_roster(
+            test_db,
             voters,
             now=datetime.fromisoformat("2026-04-02T06:00:00+00:00"),
         )
@@ -1384,7 +1417,7 @@ class TestProcessPaymentDeduction:
                 mock_bot, "Платный полный зал", roster
             )
 
-        data = get_player_balance(202)
+        data = get_player_balance(test_db, 202)
         assert data is not None
         assert data["balance"] == 350
         guest_row = next(row for row in finance_rows if row["player_id"] == 202)
@@ -1393,148 +1426,11 @@ class TestProcessPaymentDeduction:
         mock_report.assert_called_once()
 
 
-def test_persist_poll_state_roundtrip():
-    """Состояние опроса должно сохраняться и восстанавливаться из БД."""
-    init_db()
-    service = PollService()
-
-    service._poll_data["poll123"] = PollData(
-        chat_id=1,
-        poll_msg_id=2,
-        info_msg_id=3,
-        yes_voters=[VoterInfo(id=7, name="@user7", update_id=1)],
-        last_message_text="cached",
-        subs=[7],
-    )
-    service._update_tasks["poll123"] = None
-
-    service.persist_state()
-
-    stored = load_state(POLL_STATE_KEY, default={})
-    assert "poll123" in stored
-    # update_task не должен сериализоваться
-    assert "update_task" not in stored["poll123"]
-
-    service2 = PollService()
-    service2.load_persisted_state()
-
-    assert service2.has_poll("poll123")
-    restored = service2.get_poll_data("poll123")
-    assert restored is not None
-    assert restored.chat_id == 1
-    assert restored.poll_msg_id == 2
-    assert restored.info_msg_id == 3
-    yes_voters = restored.yes_voters
-    assert len(yes_voters) > 0
-    assert yes_voters[0].id == 7
-    assert yes_voters[0].name == "@user7"
-
-
-def test_load_persisted_state_prefers_db_subs_for_regular_games():
-    """При восстановлении regular poll должен брать актуальные subs из БД."""
-    init_db()
-    ensure_player(10, "old_sub")
-    ensure_player(20, "fresh_sub")
-    save_poll_template(
-        {
-            "name": "Пятница",
-            "message": "Играем?",
-            "subs": [20],
-            "enabled": 1,
-        }
-    )
-    create_game(
-        poll_id="poll123",
-        kind="regular",
-        status="open",
-        poll_template_id=1,
-        poll_name_snapshot="Пятница",
-        question_snapshot="Играем?",
-        chat_id=1,
-        poll_message_id=2,
-        info_message_id=3,
-        opened_at="2026-04-02T16:00:00+00:00",
-    )
-    save_state(
-        POLL_STATE_KEY,
-        {
-            "poll123": {
-                "kind": "regular",
-                "status": "open",
-                "poll_template_id": 1,
-                "poll_name_snapshot": "Пятница",
-                "question_snapshot": "Играем?",
-                "chat_id": 1,
-                "poll_msg_id": 2,
-                "info_msg_id": 3,
-                "yes_voters": [],
-                "last_message_text": "cached",
-                "subs": [10],
-            }
-        },
-    )
-
-    service = PollService()
-    service.load_persisted_state()
-
-    restored = service.get_poll_data("poll123")
-    assert restored is not None
-    assert restored.subs == [20]
-
-
-def test_load_persisted_state_fills_missing_voted_at_for_regular_games():
-    """Legacy regular poll без voted_at должен получить fallback на opened_at."""
-    init_db()
-    save_poll_template(
-        {
-            "name": "Пятница",
-            "message": "Играем?",
-            "subs": [],
-            "enabled": 1,
-        }
-    )
-    create_game(
-        poll_id="poll123",
-        kind="regular",
-        status="open",
-        poll_template_id=1,
-        poll_name_snapshot="Пятница",
-        question_snapshot="Играем?",
-        chat_id=1,
-        poll_message_id=2,
-        info_message_id=3,
-        opened_at="2026-04-02T16:00:00+00:00",
-    )
-    save_state(
-        POLL_STATE_KEY,
-        {
-            "poll123": {
-                "kind": "regular",
-                "status": "open",
-                "poll_template_id": 1,
-                "poll_name_snapshot": "Пятница",
-                "question_snapshot": "Играем?",
-                "chat_id": 1,
-                "poll_msg_id": 2,
-                "info_msg_id": 3,
-                "yes_voters": [{"id": 10, "name": "@legacy", "update_id": 5}],
-                "last_message_text": "cached",
-                "subs": [],
-            }
-        },
-    )
-
-    service = PollService()
-    service.load_persisted_state()
-
-    restored = service.get_poll_data("poll123")
-    assert restored is not None
-    assert restored.yes_voters[0].voted_at == "2026-04-02T16:00:00+00:00"
-
-
-def test_refresh_restored_regular_polls_schedules_only_regular_with_info_msg():
+def test_refresh_restored_regular_polls_schedules_only_regular_with_info_msg(
+    test_db: DB,
+):
     """После рестарта перерисовка должна планироваться только для regular poll с info-msg."""
-    service = PollService()
+    service = PollService(test_db)
     service._poll_data["regular"] = PollData(
         kind="regular",
         chat_id=1,
@@ -1575,9 +1471,9 @@ def test_refresh_restored_regular_polls_schedules_only_regular_with_info_msg():
 class TestHtmlEscapingInPollTexts:
     """Тесты экранирования HTML в текстах опроса."""
 
-    async def test_update_players_list_escapes_html(self, mock_bot):
+    async def test_update_players_list_escapes_html(self, test_db: DB, mock_bot):
         """Имена игроков с HTML-символами должны экранироваться."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_html_poll_id"
         voters: list[VoterInfo] = [
             VoterInfo(id=1, name="<User&1>"),
@@ -1603,9 +1499,9 @@ class TestHtmlEscapingInPollTexts:
         assert "&lt;User&amp;1&gt;" in text
         assert "<User&1>" not in text
 
-    async def test_update_players_list_includes_legend(self, mock_bot):
+    async def test_update_players_list_includes_legend(self, test_db: DB, mock_bot):
         """Текст списка игроков должен содержать легенду эмодзи."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_legend_poll_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1628,14 +1524,13 @@ class TestHtmlEscapingInPollTexts:
         assert "🏐 — донат на мяч" in text
 
     async def test_update_players_list_refreshes_stale_subscription_badges(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
         """Список игроков должен пересобирать звёзды по актуальным subs, а не по старому тексту."""
-        init_db()
-        ensure_player(1, "wrong_sub", "Wrong Sub")
-        ensure_player(2, "right_sub", "Right Sub")
+        ensure_player(test_db, 1, "wrong_sub", "Wrong Sub")
+        ensure_player(test_db, 2, "right_sub", "Right Sub")
 
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_stale_sub_badges"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1661,9 +1556,9 @@ class TestHtmlEscapingInPollTexts:
         assert "2) Wrong Sub (@wrong_sub)" in text
         assert "⭐️ Wrong Sub (@wrong_sub)" not in text
 
-    async def test_close_poll_includes_legend(self, mock_bot, temp_db):
+    async def test_close_poll_includes_legend(self, mock_bot, test_db: DB):
         """Финальный текст опроса должен содержать легенду эмодзи."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_close_poll_legend_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1687,14 +1582,13 @@ class TestHtmlEscapingInPollTexts:
         assert "🏐 — донат на мяч" in text
 
     async def test_close_poll_refreshes_stale_subscription_badges(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
         """Финальный список должен пересобирать звёзды по актуальному subs."""
-        init_db()
-        ensure_player(1, "wrong_sub", "Wrong Sub")
-        ensure_player(2, "right_sub", "Right Sub")
+        ensure_player(test_db, 1, "wrong_sub", "Wrong Sub")
+        ensure_player(test_db, 2, "right_sub", "Right Sub")
 
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_close_poll_stale_sub_badges"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1721,9 +1615,9 @@ class TestHtmlEscapingInPollTexts:
         assert "2) Wrong Sub (@wrong_sub)" in text
         assert "⭐️ Wrong Sub (@wrong_sub)" not in text
 
-    async def test_close_poll_includes_payment_details(self, mock_bot, temp_db):
+    async def test_close_poll_includes_payment_details(self, mock_bot, test_db: DB):
         """Финальный текст опроса должен содержать реквизиты для перевода."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_close_poll_payment_details_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1754,23 +1648,23 @@ class TestHtmlEscapingInPollTexts:
         assert "+79990000000" in text
 
     async def test_close_poll_includes_charge_summary_and_subscriber_unchanged(
-        self, mock_bot, temp_db
+        self, mock_bot, test_db: DB
     ):
         """Финальный текст должен показывать списание и баланс только для разовых игроков."""
-        init_db()
         poll_name = "Пятница в Академии"
         save_poll_template(
+            test_db,
             {
                 "name": poll_name,
                 "message": "Текст",
                 "cost": 150,
             }
         )
-        ensure_player(1, "regular_user", "Regular User")
-        ensure_player(2, "sub_user", "Sub User")
-        update_player_balance(2, 300)
+        ensure_player(test_db, 1, "regular_user", "Regular User")
+        ensure_player(test_db, 2, "sub_user", "Sub User")
+        update_player_balance(test_db, 2, 300)
 
-        service = PollService()
+        service = PollService(test_db)
         service._poll_data[poll_name] = PollData(
             chat_id=-1001234567890,
             poll_msg_id=123,
@@ -1803,16 +1697,16 @@ class TestHtmlEscapingInPollTexts:
             "💰 <b>Стоимость разового посещения:</b> 150₽"
         )
 
-        regular = get_player_balance(1)
-        subscriber = get_player_balance(2)
+        regular = get_player_balance(test_db, 1)
+        subscriber = get_player_balance(test_db, 2)
         assert regular is not None
         assert subscriber is not None
         assert regular["balance"] == -150
         assert subscriber["balance"] == 300
 
-    async def test_close_poll_escapes_payment_details(self, mock_bot, temp_db):
+    async def test_close_poll_escapes_payment_details(self, mock_bot, test_db: DB):
         """Реквизиты в финальном тексте должны экранироваться."""
-        service = PollService()
+        service = PollService(test_db)
         poll_id = "test_close_poll_escape_payment_details_id"
         service._poll_data[poll_id] = PollData(
             chat_id=-1001234567890,
@@ -1845,9 +1739,9 @@ class TestHtmlEscapingInPollTexts:
         assert "+7<999>&000" not in text
 
 
-def test_format_subscription_report_sorts_by_name():
+def test_format_subscription_report_sorts_by_name(test_db: DB):
     """Итоговый отчёт должен сортировать список оплат по имени."""
-    service = PollService()
+    service = PollService(test_db)
 
     report = service._format_subscription_report(
         total_voters=3,
@@ -1864,9 +1758,9 @@ def test_format_subscription_report_sorts_by_name():
     assert report.index("Борис</a> - 200 ₽") < report.index("Марат</a> - 400 ₽")
 
 
-def test_format_hall_summary_adds_three_hall_combo_price():
+def test_format_hall_summary_adds_three_hall_combo_price(test_db: DB):
     """Сводка абонемента должна показывать тариф для 3 залов."""
-    service = PollService()
+    service = PollService(test_db)
     result = calculate_subscription(
         [make_poll_template(str(i), i, cost_per_game=1500) for i in range(1, 4)],
         {str(i): {101} for i in range(1, 4)},
@@ -1879,9 +1773,9 @@ def test_format_hall_summary_adds_three_hall_combo_price():
     assert f"Комбо (3 зала): <b>{result.tier_prices[3]} ₽</b>" in summary
 
 
-def test_format_subscription_report_adds_payment_details():
+def test_format_subscription_report_adds_payment_details(test_db: DB):
     """Итоговый отчёт должен включать реквизиты для перевода."""
-    service = PollService()
+    service = PollService(test_db)
 
     with (
         patch("src.services.poll_service.PAYMENT_NAME", "Rakhma"),
@@ -1903,9 +1797,9 @@ def test_format_subscription_report_adds_payment_details():
     assert "+79990000000" in report
 
 
-def test_format_subscription_report_adds_profile_links():
+def test_format_subscription_report_adds_profile_links(test_db: DB):
     """Итоговый отчёт должен включать ссылки на профили игроков."""
-    service = PollService()
+    service = PollService(test_db)
 
     report = service._format_subscription_report(
         total_voters=1,

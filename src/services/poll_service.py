@@ -16,7 +16,10 @@ from aiogram.exceptions import (
     TelegramMigrateToChat,
     TelegramNetworkError,
 )
+from pydantic import TypeAdapter, ValidationError
+from returns.result import Failure, Success
 
+from .. import db2
 from ..config import (
     ADMIN_USER_ID,
     MAX_PLAYERS,
@@ -27,44 +30,20 @@ from ..config import (
     POLL_OPTIONS,
     RESERVE_PLAYERS,
 )
-from ..db import (
-    POLL_STATE_KEY,
-    add_transaction,
-    close_game,
-    count_player_regular_participations,
-    create_backup,
-    create_game,
-    ensure_player,
-    get_fund_balance,
-    get_game,
-    get_game_skips,
-    get_monthly_game_by_target_month,
-    get_open_game_by_template_id,
-    get_open_games,
-    get_open_monthly_game,
-    get_player_balance,
-    get_player_info,
-    get_poll_templates,
-    get_regular_games_for_date,
-    get_single_game_income_stats,
-    load_monthly_votes,
-    load_state,
-    save_game_participants,
-    save_poll_template,
-    save_state,
-    update_game_info_message,
-    update_game_last_info_text,
-    update_player_and_transaction_atomic,
-    update_player_balance,
-)
+from ..db2 import DB, POLL_STATE_KEY
 from ..poll import PollData, PollRoster, VoterInfo, build_regular_poll_roster
 from ..types import (
+    DBResult,
+    GameInfo,
     GameSkips,
     HallBreakdown,
     HallNamesByPlayer,
+    InvariantViolation,
     MonthlyVotes,
+    NotFound,
     PollCreationSpec,
     PollTemplate,
+    PollTemplateId,
     SubscriberCharge,
     SubscriptionResult,
     VotersByHallName,
@@ -81,6 +60,36 @@ from ..utils import (
     normalize_telegram_username,
     retry_async,
     save_error_dump,
+)
+from .state import StateError, invalid_state, require_state
+
+# Эти сценарии ещё не разбирают DBResult. Восстановление состояния не должно
+# загружать их зависимости или подменять их одноимёнными функциями DB2.
+lazy from ..db import (
+    add_transaction,
+    close_game,
+    count_player_regular_participations,
+    create_backup,
+    create_game,
+    ensure_player,
+    get_fund_balance,
+    get_game,
+    get_game_skips,
+    get_monthly_game_by_target_month,
+    get_open_game_by_template_id,
+    get_open_monthly_game,
+    get_player_balance,
+    get_player_info,
+    get_poll_templates,
+    get_regular_games_for_date,
+    get_single_game_income_stats,
+    load_monthly_votes,
+    save_game_participants,
+    save_poll_template,
+    update_game_info_message,
+    update_game_last_info_text,
+    update_player_and_transaction_atomic,
+    update_player_balance,
 )
 
 logger = logging.getLogger(__name__)
@@ -341,13 +350,169 @@ def calculate_subscription(
     )
 
 
+type ActivePolls = dict[str, PollData]
+type CachedPoll = dict[str, object]
+
+_POLL_CACHE = TypeAdapter(dict[str, CachedPoll])
+_CACHED_VOTES = TypeAdapter(dict[str, list[int]])
+
+
+def _cached_votes(raw: object) -> MonthlyVotes:
+    # В JSON ключи всегда строки. Преобразуем только ID, не индексы ответов.
+    # Разные записи одного ID не должны сливаться с потерей голоса.
+    votes: MonthlyVotes = {}
+    for key, indexes in _CACHED_VOTES.validate_python(raw, strict=True).items():
+        player_id = int(key)
+        if str(player_id) != key:
+            raise ValueError("Некорректный ID игрока в monthly_votes")
+        votes[player_id] = indexes
+    return votes
+
+
+def _snapshot_options(raw: str, column: str) -> object:
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"Некорректный JSON в games.{column}") from error
+
+
+def _restore_poll(
+    cached: CachedPoll,
+    game: GameInfo | None,
+    template: PollTemplate | None,
+    votes: MonthlyVotes,
+) -> PollData:
+    """Собирает один опрос, не меняя снимок игры и сохранённые голоса."""
+    fields = cached.copy()
+    if game is not None:
+        fields.update(
+            kind=game["kind"],
+            status=game["status"],
+            poll_template_id=game["poll_template_id"],
+            poll_name_snapshot=game["poll_name_snapshot"],
+            question_snapshot=game["question_snapshot"],
+            opened_at=game["opened_at"],
+            game_date=game["game_date"],
+            chat_id=game["chat_id"],
+            poll_msg_id=game["poll_message_id"],
+            info_msg_id=game["info_message_id"],
+            final_message_id=game["final_message_id"],
+            options=_snapshot_options(game["options_json"], "options_json"),
+            option_poll_names=_snapshot_options(
+                game["option_poll_names_json"], "option_poll_names_json"
+            ),
+        )
+        fields.setdefault("last_message_text", game["last_info_text"])
+        if game["target_month_snapshot"] is not None:
+            fields["target_month"] = game["target_month_snapshot"]
+        if game["kind"] == "regular":
+            # Подписки могли измениться уже после записи poll_state.
+            fields["subs"] = template["subs"] if template is not None else []
+            fields["monthly_votes"] = {}
+
+    if votes:
+        fields["monthly_votes"] = votes
+    elif "monthly_votes" in fields:
+        fields["monthly_votes"] = _cached_votes(fields["monthly_votes"])
+
+    data = PollData.model_validate(fields, strict=True, extra="forbid")
+    if data.status != "open" or data.kind not in ("regular", "monthly_subscription"):
+        raise ValueError("Ожидался открытый обычный или месячный опрос")
+    if (
+        data.game_date is not None
+        and date.fromisoformat(data.game_date).isoformat() != data.game_date
+    ):
+        raise ValueError("Ожидалась дата игры YYYY-MM-DD")
+    if data.target_month is not None:
+        date.fromisoformat(f"{data.target_month}-01")
+    if game is not None or data.opened_at:
+        opened_at = datetime.fromisoformat(data.opened_at)
+        if template is not None and data.game_date is None:
+            data.game_date = next_game_moscow(template, opened_at).date().isoformat()
+    for voter in data.yes_voters:
+        if voter.voted_at:
+            datetime.fromisoformat(voter.voted_at)
+    if data.kind == "monthly_subscription":
+        if len(data.options) != len(data.option_poll_names):
+            raise ValueError("Количество вариантов опроса и привязок к залам различается")
+        _group_monthly_votes(data.monthly_votes, data.option_poll_names)
+    return data
+
+
+@db2.read_snapshot
+def _read_poll_state(db: DB) -> DBResult[ActivePolls]:
+    """Кэш, открытые игры, абонементы и голоса должны относиться к одному снимку."""
+    match db2.load_state(db, POLL_STATE_KEY, default={}):
+        case Failure(error):
+            return Failure(error)
+        case Success(raw):
+            try:
+                cached = _POLL_CACHE.validate_python(raw, strict=True)
+            except ValidationError as error:
+                return Failure(invalid_state(POLL_STATE_KEY, error))
+        case _:
+            raise TypeError("load_state не вернула DBResult")
+
+    match db2.get_open_games(db):
+        case Failure(error):
+            return Failure(error)
+        case Success(rows):
+            games = {game["poll_id"]: game for game in rows}
+        case _:
+            raise TypeError("get_open_games не вернула DBResult")
+
+    templates: dict[PollTemplateId, PollTemplate] = {}
+    if any(game["kind"] == "regular" for game in games.values()):
+        match db2.get_poll_templates(db):
+            case Failure(error):
+                return Failure(error)
+            case Success(halls):
+                templates = {hall["id"]: hall for hall in halls}
+
+    restored: ActivePolls = {}
+    # Только при отсутствии открытых игр ищем старые опросы без строки games.
+    for poll_id in games or cached:
+        game = games.get(poll_id)
+        template = None
+        votes: MonthlyVotes = {}
+        if game is None:
+            match db2.get_game(db, poll_id):
+                case Success(_):
+                    # В этом же снимке нет открытых игр: опрос уже закрыт или отменён.
+                    continue
+                case Failure(NotFound("game", _)):
+                    pass
+                case Failure(error):
+                    return Failure(error)
+        elif game["kind"] == "monthly_subscription":
+            match db2.load_monthly_votes(db, poll_id):
+                case Failure(error):
+                    return Failure(error)
+                case Success(answers):
+                    votes = answers
+        elif game["poll_template_id"] is not None:
+            template_id = game["poll_template_id"]
+            template = templates.get(template_id)
+            if template is None:
+                return Failure(NotFound("poll_template", template_id))
+        try:
+            restored[poll_id] = _restore_poll(
+                cached.get(poll_id, {}), game, template, votes
+            )
+        except ValueError as error:
+            return Failure(invalid_state(f"{POLL_STATE_KEY}.{poll_id}", error))
+    return Success(restored)
+
+
 class PollService:
     """Сервис для управления опросами и их состоянием."""
 
-    def __init__(self) -> None:
+    def __init__(self, db: DB) -> None:
         """Инициализация сервиса опросов."""
-        self._poll_data: dict[str, PollData] = {}
+        self._db = db
+        self._poll_data: ActivePolls = {}
         self._update_tasks: dict[str, Task[None] | None] = {}
+        self._restore_failed = False
 
     async def _safe_send_message(
         self,
@@ -424,7 +589,7 @@ class PollService:
         """Проверить существование опроса."""
         return poll_id in self._poll_data
 
-    def get_all_polls(self) -> dict[str, PollData]:
+    def get_all_polls(self) -> ActivePolls:
         """Получить все активные опросы."""
         return self._poll_data.copy()
 
@@ -457,7 +622,8 @@ class PollService:
     def build_regular_poll_spec(self, poll_template_id: int) -> PollCreationSpec | None:
         """Собирает spec обычного опроса из актуальных данных БД."""
         template = next(
-            (p for p in get_poll_templates() if p["id"] == poll_template_id), None
+            (p for p in get_poll_templates(self._db) if p["id"] == poll_template_id),
+            None,
         )
         if template is None:
             logging.warning(
@@ -501,10 +667,10 @@ class PollService:
                 raise ValueError("target_month must use YYYY-MM format")
 
         target_month_snapshot = target_month or get_next_month_str(datetime.now(UTC))
-        skips = get_game_skips()
+        skips = get_game_skips(self._db)
         paid_polls = [
             p
-            for p in enabled_paid_polls(get_poll_templates())
+            for p in enabled_paid_polls(get_poll_templates(self._db))
             if monthly_game_schedule(p, target_month_snapshot, skips)[0] > 0
         ]
         if not paid_polls:
@@ -544,7 +710,7 @@ class PollService:
         bot_enabled: bool,
     ) -> int:
         """Открывает обычный опрос по шаблону из БД."""
-        if get_open_game_by_template_id(poll_template_id) is not None:
+        if get_open_game_by_template_id(self._db, poll_template_id) is not None:
             logging.info(
                 "ℹ️ Опрос для шаблона %s уже открыт, повторное открытие пропущено",
                 poll_template_id,
@@ -564,13 +730,13 @@ class PollService:
         target_month: str | None = None,
     ) -> int:
         """Открывает месячный опрос по актуальным данным БД."""
-        if get_open_monthly_game() is not None:
+        if get_open_monthly_game(self._db) is not None:
             logging.info("ℹ️ Месячный опрос уже открыт, повторное открытие пропущено")
             return chat_id
 
         if (
             target_month is not None
-            and get_monthly_game_by_target_month(target_month) is not None
+            and get_monthly_game_by_target_month(self._db, target_month) is not None
         ):
             logging.warning(
                 "⚠️ Месячный опрос для target_month=%s уже существует, "
@@ -588,152 +754,34 @@ class PollService:
         return await self.send_poll_spec(bot, chat_id, spec, bot_enabled)
 
     def persist_state(self) -> None:
-        """Сохранить состояние опросов в базу данных."""
-        serializable: dict[str, dict] = {}
-        for poll_id, data in self._poll_data.items():
-            serializable[poll_id] = data.model_dump(mode="json")
-        save_state(POLL_STATE_KEY, serializable)
+        """Сохранить данные опросов, но не задачи обновления Telegram."""
+        if self._restore_failed:
+            raise StateError(
+                POLL_STATE_KEY,
+                InvariantViolation("Нельзя сохранять опросы после ошибки восстановления"),
+            )
+        payload = {
+            poll_id: data.model_dump(mode="json", warnings="error")
+            for poll_id, data in self._poll_data.items()
+        }
+        require_state(POLL_STATE_KEY, db2.save_state(self._db, POLL_STATE_KEY, payload))
 
     def load_persisted_state(self) -> None:
-        """Восстановить состояние опросов из базы данных."""
-        logging.debug("Попытка восстановления сохраненного состояния опросов...")
-        stored = load_state(POLL_STATE_KEY, default={})
-        if not isinstance(stored, dict):
-            logging.warning(
-                "⚠️ Сохранённое состояние опросов повреждено (не словарь), fallback будет пропущен"
-            )
-            stored = {}
-
-        self._poll_data.clear()
-        self._update_tasks.clear()
-
-        successful = 0
-        failed = 0
-        stored_games = {row["poll_id"]: row for row in get_open_games()}
-        templates_by_id = {p["id"]: p for p in get_poll_templates()}
-        if stored_games:
-            for poll_id, row in stored_games.items():
-                try:
-                    fallback = stored.get(poll_id, {})
-                    options = json.loads(row.get("options_json") or "[]")
-                    option_poll_names = json.loads(
-                        row.get("option_poll_names_json") or "[]"
-                    )
-                    template_subs = []
-                    template_id = row.get("poll_template_id")
-                    if template_id in templates_by_id:
-                        template_subs = templates_by_id[template_id]["subs"]
-                    poll_kind = str(row.get("kind") or "regular")
-                    restored_subs = list(fallback.get("subs", template_subs))
-                    if poll_kind == "regular":
-                        # TEMP: после рестарта regular poll должен доверять БД, а не stale
-                        # списку подписчиков из poll_state. Это точечная синхронизация, пока
-                        # не придумаем более чистую стратегию хранения/восстановления subs.
-                        restored_subs = template_subs
-                    restored_opened_at = str(row.get("opened_at") or "")
-                    game_date = row.get("game_date")
-                    if (
-                        poll_kind == "regular"
-                        and not game_date
-                        and template_id in templates_by_id
-                    ):
-                        game_date = (
-                            next_game_moscow(
-                                templates_by_id[template_id],
-                                datetime.fromisoformat(restored_opened_at),
-                            )
-                            .date()
-                            .isoformat()
-                        )
-                    restored = PollData(
-                        game_date=game_date,
-                        kind=poll_kind,
-                        status=str(row.get("status") or "open"),
-                        poll_template_id=row.get("poll_template_id"),
-                        poll_name_snapshot=str(row.get("poll_name_snapshot") or ""),
-                        question_snapshot=str(row.get("question_snapshot") or ""),
-                        opened_at=restored_opened_at,
-                        chat_id=int(row["chat_id"]),
-                        poll_msg_id=int(row["poll_message_id"]),
-                        info_msg_id=row.get("info_message_id"),
-                        final_message_id=row.get("final_message_id"),
-                        yes_voters=[
-                            VoterInfo(
-                                **{
-                                    **item,
-                                    "voted_at": item.get("voted_at")
-                                    or restored_opened_at,
-                                }
-                            )
-                            for item in fallback.get("yes_voters", [])
-                            if isinstance(item, dict)
-                        ],
-                        last_message_text=str(
-                            fallback.get(
-                                "last_message_text",
-                                row.get("last_info_text") or "⏳ Идёт сбор голосов...",
-                            )
-                        ),
-                        subs=restored_subs,
-                        options=[str(value) for value in options],
-                        option_poll_names=[
-                            str(value) if value is not None else None
-                            for value in option_poll_names
-                        ],
-                        monthly_votes=(
-                            load_monthly_votes(poll_id) or fallback.get("monthly_votes", {})
-                            if poll_kind == "monthly_subscription" else {}
-                        ),
-                        target_month=(
-                            str(row.get("target_month_snapshot"))
-                            if row.get("target_month_snapshot")
-                            else fallback.get("target_month")
-                        ),
-                    )
-                    if poll_kind == "regular":
-                        restored.yes_voters = self._normalize_voter_timestamps(
-                            restored.yes_voters, restored.opened_at
-                        )
-                    self._poll_data[poll_id] = restored
-                    self._update_tasks[poll_id] = None
-                    successful += 1
-                    logging.debug(f"  Восстановлен опрос из games {poll_id}")
-                except (TypeError, KeyError, ValueError, sqlite3.Error):
-                    failed += 1
-                    logging.exception(
-                        f"❌ Не удалось восстановить состояние игры {poll_id} из таблицы games"
-                    )
-            if successful > 0:
-                logging.info(f"✅ Восстановлено опросов из games: {successful}")
-            if failed > 0:
-                logging.warning(f"⚠️ Не удалось восстановить опросов из games: {failed}")
-            return
-
-        for poll_id, data in stored.items():
-            try:
-                game = get_game(poll_id)
-                if game and game["status"] != "open":
-                    continue
-                restored = PollData(**data)
-                if restored.kind == "regular":
-                    restored.yes_voters = self._normalize_voter_timestamps(
-                        restored.yes_voters, restored.opened_at
-                    )
-                self._poll_data[poll_id] = restored
-                self._update_tasks[poll_id] = None
-                successful += 1
-                logging.debug(f"  Восстановлен опрос {poll_id}")
-            except (TypeError, KeyError, ValueError):
-                failed += 1
-                logging.exception(
-                    f"❌ Не удалось восстановить состояние опроса {poll_id}. "
-                    f"Проверьте структуру данных в БД."
+        """Заменить состояние только после успешного чтения всех опросов."""
+        # При ошибке даже финальное сохранение не должно затереть исходный кэш.
+        self._restore_failed = True
+        restored = require_state(POLL_STATE_KEY, _read_poll_state(self._db))
+        for data in restored.values():
+            if data.kind == "regular":
+                data.yes_voters = self._normalize_voter_timestamps(
+                    data.yes_voters, data.opened_at
                 )
-
-        if successful > 0:
-            logging.info(f"✅ Восстановлено опросов: {successful}")
-        if failed > 0:
-            logging.warning(f"⚠️ Не удалось восстановить опросов: {failed}")
+        for poll_id in self._update_tasks:
+            self.cancel_update_task(poll_id)
+        self._poll_data = restored
+        self._update_tasks = dict.fromkeys(restored)
+        self._restore_failed = False
+        logger.info("Восстановлено опросов: %d", len(restored))
 
     def refresh_restored_regular_polls(self, bot: Bot) -> None:
         """Планирует обновление UI для восстановленных regular poll."""
@@ -761,6 +809,15 @@ class PollService:
         if task is not None:
             task.cancel()
             logging.debug("Предыдущая задача обновления отменена")
+
+    async def stop_updates(self) -> None:
+        """Дожидается отмены отложенных обновлений до закрытия БД."""
+        tasks = [task for task in self._update_tasks.values() if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
+        self._update_tasks.clear()
 
     def create_update_task(self, poll_id: str, bot: Bot) -> None:
         """Создать задачу обновления списка игроков для опроса."""
@@ -792,11 +849,10 @@ class PollService:
         )
         if normalized_voters != data.yes_voters:
             data.yes_voters = normalized_voters
-        return build_regular_poll_roster(data)
+        return build_regular_poll_roster(self._db, data)
 
-    @staticmethod
-    def _format_roster_entry_name(entry: Any) -> str:
-        player = get_player_info(entry.player_id)
+    def _format_roster_entry_name(self, entry: Any) -> str:
+        player = get_player_info(self._db, entry.player_id)
         if player is None:
             return escape_html(entry.rendered_name)
 
@@ -813,40 +869,36 @@ class PollService:
             entry.player_id,
         )
 
-    @classmethod
-    def _format_roster_lines(cls, entries: list[Any]) -> str:
+    def _format_roster_lines(self, entries: list[Any]) -> str:
         return "\n".join(
-            f"{index}) {cls._format_roster_entry_name(entry)}"
+            f"{index}) {self._format_roster_entry_name(entry)}"
             for index, entry in enumerate(entries, start=1)
         )
 
-    @classmethod
     def _format_roster_lines_with_balances(
-        cls, entries: list[Any], charge_by_player: dict[int, dict[str, Any]]
+        self, entries: list[Any], charge_by_player: dict[int, dict[str, Any]]
     ) -> str:
         return "\n".join(
-            f"{index}) {cls._format_roster_entry_with_balance(entry, charge_by_player)}"
+            f"{index}) {self._format_roster_entry_with_balance(entry, charge_by_player)}"
             for index, entry in enumerate(entries, start=1)
         )
 
-    @classmethod
     def _format_roster_entry_with_balance(
-        cls, entry: Any, charge_by_player: dict[int, dict[str, Any]]
+        self, entry: Any, charge_by_player: dict[int, dict[str, Any]]
     ) -> str:
-        name = cls._format_roster_entry_name(entry)
-        balance = cls._get_final_balance_for_entry(entry, charge_by_player)
+        name = self._format_roster_entry_name(entry)
+        balance = self._get_final_balance_for_entry(entry, charge_by_player)
         return f"{name} ({balance}₽)"
 
-    @staticmethod
     def _get_final_balance_for_entry(
-        entry: Any, charge_by_player: dict[int, dict[str, Any]]
+        self, entry: Any, charge_by_player: dict[int, dict[str, Any]]
     ) -> int:
         charge = charge_by_player.get(int(entry.player_id), {})
         balance_after = charge.get("balance_after")
         if balance_after is not None:
             return int(balance_after)
 
-        player = get_player_balance(entry.player_id)
+        player = get_player_balance(self._db, entry.player_id)
         if player is None:
             return 0
         return int(player.get("balance", 0) or 0)
@@ -929,9 +981,8 @@ class PollService:
     def _append_roster_legend(text: str) -> str:
         return text + "\n\n⭐️ — абонемент\n🏐 — донат на мяч\n🙋 — гость"
 
-    @staticmethod
-    def _get_single_game_cost(poll_name: str) -> int:
-        poll_templates = get_poll_templates()
+    def _get_single_game_cost(self, poll_name: str) -> int:
+        poll_templates = get_poll_templates(self._db)
         poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
         if poll_config is None:
             return 0
@@ -1166,6 +1217,7 @@ class PollService:
         opened_at = opened_dt.isoformat()
 
         if not create_game(
+            self._db,
             poll_id=poll_message.poll.id,
             kind=spec.kind,
             status="open",
@@ -1202,6 +1254,7 @@ class PollService:
             return chat_id
 
         update_game_info_message(
+            self._db,
             poll_message.poll.id,
             info_message_id=info_message.message_id if info_message else None,
             last_info_text="⏳ Идёт сбор голосов...",
@@ -1292,7 +1345,7 @@ class PollService:
 
                 await edit_with_retry()
                 data.last_message_text = text
-                update_game_last_info_text(poll_id, text)
+                update_game_last_info_text(self._db, poll_id, text)
                 main_count = len(roster.main_entries)
                 reserve_count = len(roster.reserve_entries)
                 booked_count = len(roster.booked_entries)
@@ -1354,7 +1407,9 @@ class PollService:
         ):
             return False
         if not is_game_skipped(
-            date.fromisoformat(data.game_date), data.poll_template_id, get_game_skips()
+            date.fromisoformat(data.game_date),
+            data.poll_template_id,
+            get_game_skips(self._db),
         ):
             return False
         await self.cancel_skipped_games(bot, data.game_date, data.poll_template_id)
@@ -1367,7 +1422,7 @@ class PollService:
         notes = []
         cancelled = []
         # Сначала исключаем ВСЕ затронутые опросы из расчёта, до первого await.
-        for game in get_regular_games_for_date(game_date, hall_id):
+        for game in get_regular_games_for_date(self._db, game_date, hall_id):
             poll_id = game["poll_id"]
             name = game["poll_name_snapshot"]
             data = self.get_poll_data(poll_id)
@@ -1377,6 +1432,7 @@ class PollService:
                 )
                 continue
             if not close_game(
+                self._db,
                 poll_id, status="cancelled", closed_at=datetime.now(UTC).isoformat()
             ):
                 notes.append(f"⚠️ {name}: не удалось подтвердить отмену опроса в базе.")
@@ -1442,7 +1498,7 @@ class PollService:
 
         data = self.get_poll_data(poll_id)
         if data is None:
-            game = get_game(poll_id)
+            game = get_game(self._db, poll_id)
             if game is None or str(game.get("status")) != "open":
                 logging.info(f"⚠️ Нет активного опроса для закрытия poll_id={poll_id}")
                 return False
@@ -1458,7 +1514,7 @@ class PollService:
             if data.kind == "monthly_subscription"
             else "daily_poll_finalize"
         )
-        create_backup(backup_reason)
+        create_backup(self._db, backup_reason)
 
         if await self._cancel_if_skipped(bot, data):
             return False
@@ -1573,9 +1629,10 @@ class PollService:
                 }
             )
         if participant_rows:
-            save_game_participants(poll_id, participant_rows)
+            save_game_participants(self._db, poll_id, participant_rows)
 
         close_game(
+            self._db,
             poll_id,
             status="closed",
             closed_at=datetime.now(UTC).isoformat(),
@@ -1599,7 +1656,7 @@ class PollService:
         try:
             # Старый poll_state допустим только при успешном чтении пустой таблицы.
             # При ошибке оставляем опрос для повторной обработки после сверки.
-            votes = load_monthly_votes(poll_id) or data.monthly_votes
+            votes = load_monthly_votes(self._db, poll_id) or data.monthly_votes
             votes_by_poll = _group_monthly_votes(votes, data.option_poll_names)
         except (ValueError, sqlite3.Error):
             logger.exception("Ошибка чтения голосов %s: расчёт абонемента остановлен", poll_id)
@@ -1608,14 +1665,15 @@ class PollService:
         offered_names = {name for name in data.option_poll_names if name is not None}
         paid_polls = [
             p
-            for p in enabled_paid_polls(get_poll_templates())
+            for p in enabled_paid_polls(get_poll_templates(self._db))
             if p["name"] in offered_names
         ]
         # --- Расчёт стоимости абонемента ---
         total_voters = len(data.monthly_votes)
         target_month = self._resolve_target_month(data)
-        fund_balance = get_fund_balance()
+        fund_balance = get_fund_balance(self._db)
         single_game_income_stats = get_single_game_income_stats(
+            self._db,
             months_back=SINGLE_GAME_STATS_MONTHS_BACK,
             before_month=target_month,
         )
@@ -1626,7 +1684,7 @@ class PollService:
             target_month,
             fund_balance,
             single_game_income_stats,
-            game_skips=get_game_skips(),
+            game_skips=get_game_skips(self._db),
         )
         # За время голосования у зала могли отменить все игры месяца.
         billed_ids = {h.poll_template_id for h in result.paid_polls}
@@ -1636,7 +1694,7 @@ class PollService:
                 if template["id"] in billed_ids
                 else []
             )
-            save_poll_template(template)
+            save_poll_template(self._db, template)
 
         # Касса не меняется при закрытии опроса — уменьшается только при оплате залов
 
@@ -1720,6 +1778,7 @@ class PollService:
                 logging.exception("❌ Не удалось отправить отчёт по абонементам админу")
 
         close_game(
+            self._db,
             poll_id,
             status="closed",
             closed_at=datetime.now(UTC).isoformat(),
@@ -1742,16 +1801,15 @@ class PollService:
 
     # ── Вспомогательные методы для абонемента ────────────────────────────────
 
-    @staticmethod
     def _apply_subscription_charges(
-        result: SubscriptionResult, month: str
+        self, result: SubscriptionResult, month: str
     ) -> list[dict[str, Any]]:
         """Применяет списания к БД и возвращает список данных для отчёта."""
         charged: list[dict[str, Any]] = []
         halls = {hall.name: hall for hall in result.paid_polls}
         for charge in result.subscriber_charges:
-            ensure_player(charge.user_id)
-            player_data = get_player_balance(charge.user_id)
+            ensure_player(self._db, charge.user_id)
+            player_data = get_player_balance(self._db, charge.user_id)
             old_balance = player_data.get("balance", 0) if player_data else 0
 
             # Фиксируем состав комбо и знаменатель расчёта до последующих отмен.
@@ -1764,6 +1822,7 @@ class PollService:
             }
             halls_str = ", ".join(charge.halls)
             if not update_player_and_transaction_atomic(
+                self._db,
                 charge.user_id,
                 -charge.total,
                 f"Абонемент: {halls_str} ({month})",
@@ -1940,7 +1999,7 @@ class PollService:
             roster: Единый состав игроков regular-опроса
         """
         # Получаем информацию о стоимости опроса из БД
-        poll_templates = get_poll_templates()
+        poll_templates = get_poll_templates(self._db)
         poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
 
         if poll_config is None:
@@ -2029,7 +2088,9 @@ class PollService:
                 continue
 
             if entry.is_guest:
-                previous_games = count_player_regular_participations(entry.player_id)
+                previous_games = count_player_regular_participations(
+                    self._db, entry.player_id
+                )
                 guest_free_reason = "none"
                 if previous_games < GUEST_FREE_FIRST_GAMES:
                     guest_free_reason = "first_games"
@@ -2055,20 +2116,21 @@ class PollService:
                     continue
 
             # Убеждаемся, что игрок есть в БД
-            ensure_player(entry.player_id, entry.rendered_name)
+            ensure_player(self._db, entry.player_id, entry.rendered_name)
 
             # Получаем текущий баланс (get_player_balance возвращает dict с ключом "balance" или None)
-            player_data = get_player_balance(entry.player_id)
+            player_data = get_player_balance(self._db, entry.player_id)
             old_balance = player_data.get("balance", 0) if player_data else 0
 
             # Списываем средства
-            update_player_balance(entry.player_id, -cost)
+            update_player_balance(self._db, entry.player_id, -cost)
             new_balance = old_balance - cost
 
             # Добавляем транзакцию в историю
             game_date = datetime.now().strftime("%d.%m.%Y")
             description = f"Зал: {poll_name} ({game_date})"
             add_transaction(
+                self._db,
                 entry.player_id,
                 -cost,
                 description,

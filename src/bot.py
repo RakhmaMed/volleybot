@@ -7,6 +7,10 @@ Telegram-бот для организации опросов.
 
 import asyncio
 import logging
+import os
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -32,9 +36,10 @@ from .config import (
     WEBHOOK_SECRET,
     WEBHOOK_URL,
 )
-from .db import cleanup_old_backups, create_backup, get_poll_templates, init_db
+from .db import cleanup_old_backups, create_backup
+from .db2 import DB
 from .handlers import register_handlers, setup_bot_commands
-from .scheduler import setup_scheduler
+from .scheduler import setup_scheduler, stop_background_tasks
 from .services import AdminService, BotStateService, PollService
 from .utils import (
     generate_webhook_secret_path,
@@ -73,29 +78,19 @@ async def _notify_admin(bot: Bot, text: str) -> None:
         LOGGER.exception("Не удалось отправить служебное уведомление админу")
 
 
-def _find_inconsistent_poll_templates() -> list[str]:
-    """Возвращает список шаблонов с неконсистентными cost/cost_per_game."""
-    inconsistent: list[str] = []
-    for template in get_poll_templates():
-        cost = template["cost"]
-        cost_per_game = template["cost_per_game"]
-        if cost_per_game == 0 and cost != 0:
-            name = template["name"]
-            inconsistent.append(f"• {name}: cost={cost}, cost_per_game={cost_per_game}")
-    return inconsistent
-
 
 async def on_startup(
     bot: Bot,
     scheduler: AsyncIOScheduler,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    db: DB,
     effective_webhook_path: str | None = None,
 ) -> None:
     """Выполняется при запуске бота."""
     LOGGER.info("Инициализация бота...")
-    cleanup_old_backups()
-    create_backup("startup")
+    cleanup_old_backups(db.path)
+    create_backup(db, "startup")
 
     # Загружаем список игроков один раз при старте
     poll_service.load_persisted_state()
@@ -107,20 +102,8 @@ async def on_startup(
     # Устанавливаем команды бота
     await setup_bot_commands(bot)
 
-    inconsistent_polls = _find_inconsistent_poll_templates()
-    if inconsistent_polls:
-        LOGGER.warning(
-            "Найдены шаблоны с cost > 0 и cost_per_game == 0: %s",
-            inconsistent_polls,
-        )
-        await _notify_admin(
-            bot,
-            "⚠️ Найдены неконсистентные шаблоны залов:\n"
-            "Если cost_per_game = 0, то cost тоже должен быть 0.\n\n"
-            + "\n".join(inconsistent_polls),
-        )
 
-    setup_scheduler(scheduler, bot, bot_state_service, poll_service)
+    setup_scheduler(scheduler, bot, bot_state_service, poll_service, db=db)
     scheduler.start()
     LOGGER.info("Планировщик запущен")
 
@@ -197,23 +180,23 @@ async def on_startup(
     await _notify_admin(bot, f"🟢 Бот запущен ({mode}).")
 
 
+
 async def on_shutdown(
     bot: Bot,
     scheduler: AsyncIOScheduler,
     bot_state_service: BotStateService,
     poll_service: PollService,
+    db: DB,
     is_webhook: bool = False,
 ) -> None:
     """Выполняется при остановке бота."""
     LOGGER.info("🛑 Начало процедуры остановки бота...")
-    create_backup("shutdown")
+    await stop_background_tasks(scheduler, poll_service)
+    poll_service.persist_state()
+    bot_state_service.persist_state()
+    create_backup(db, "shutdown")
 
     await _notify_admin(bot, "🔴 Бот остановлен.")
-
-    if scheduler.running:
-        LOGGER.debug("Остановка планировщика...")
-        scheduler.shutdown()
-        LOGGER.info("✅ Планировщик остановлен")
 
     if is_webhook:
         LOGGER.debug("Удаление webhook...")
@@ -235,56 +218,59 @@ async def on_shutdown(
     LOGGER.debug("Закрытие сессии бота...")
     await bot.session.close()
 
-    LOGGER.debug("Сохранение состояния сервисов...")
-    poll_service.persist_state()
-    bot_state_service.persist_state()
     LOGGER.info("✅ Бот успешно остановлен")
+
+
+@contextmanager
+def _application(webhook_path: str | None = None) -> Generator[tuple[Bot, Dispatcher]]:
+    # При ошибке создания сервисов или startup aiogram не вызывает shutdown.
+    # Владелец БД охватывает и настройку, и всё время работы диспетчера.
+    path = os.getenv("VOLLEYBOT_DB_PATH") or (
+        Path(__file__).parent.parent / "data" / "volleybot.db"
+    )
+    with closing(DB(path)) as db:
+        bot_state_service = BotStateService(db, default_chat_id=CHAT_ID)
+        poll_service = PollService(db)
+        bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        scheduler = AsyncIOScheduler(timezone=SCHEDULER_TIMEZONE)
+        dp = Dispatcher(
+            admin_service=AdminService(default_chat_id=CHAT_ID),
+            bot_state_service=bot_state_service,
+            poll_service=poll_service,
+            scheduler=scheduler,
+        )
+        register_handlers(dp, bot, db)
+
+        async def startup_handler() -> None:
+            try:
+                await on_startup(
+                    bot, scheduler, bot_state_service, poll_service, db, webhook_path
+                )
+            except BaseException:
+                await stop_background_tasks(scheduler, poll_service)
+                await bot.session.close()
+                raise
+
+        async def shutdown_handler() -> None:
+            await on_shutdown(
+                bot,
+                scheduler,
+                bot_state_service,
+                poll_service,
+                db,
+                is_webhook=webhook_path is not None,
+            )
+
+        dp.startup.register(startup_handler)
+        dp.shutdown.register(shutdown_handler)
+        yield bot, dp
 
 
 async def run_polling() -> None:
     """Запуск в режиме polling."""
-    # Проверяем файл до загрузки состояния и любых запросов к Telegram.
-    init_db()
-
-    # Инициализация сервисов
-    admin_service = AdminService(default_chat_id=CHAT_ID)
-    bot_state_service = BotStateService(default_chat_id=CHAT_ID)
-    poll_service = PollService()
-
-    # Инициализация бота и диспетчера
-    bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-
-    # Планировщик задач
-    scheduler = AsyncIOScheduler(timezone=SCHEDULER_TIMEZONE)
-
-    # Сохраняем сервисы и планировщик в workflow_data для доступа из handlers
-    dp.workflow_data.update(
-        {
-            "admin_service": admin_service,
-            "bot_state_service": bot_state_service,
-            "poll_service": poll_service,
-            "scheduler": scheduler,
-        }
-    )
-
-    # Регистрация обработчиков
-    register_handlers(dp, bot)
-
-    # Регистрация startup/shutdown
-    async def startup_handler():
-        await on_startup(bot, scheduler, bot_state_service, poll_service)
-
-    async def shutdown_handler():
-        await on_shutdown(
-            bot, scheduler, bot_state_service, poll_service, is_webhook=False
-        )
-
-    dp.startup.register(startup_handler)
-    dp.shutdown.register(shutdown_handler)
-
-    LOGGER.info("🚀 Запуск бота в режиме polling...")
-    await dp.start_polling(bot)
+    with _application() as (bot, dp):
+        LOGGER.info("🚀 Запуск бота в режиме polling...")
+        await dp.start_polling(bot)
 
 
 def run_webhook() -> None:
@@ -294,53 +280,13 @@ def run_webhook() -> None:
         f"Webhook настройки: Host={WEBHOOK_HOST}, Port={WEBHOOK_PORT}, Path={WEBHOOK_PATH}"
     )
 
-    # Проверяем файл до загрузки состояния и любых запросов к Telegram.
-    init_db()
+    path = WEBHOOK_PATH or generate_webhook_secret_path(TOKEN)
+    # web.run_app управляет циклом событий в вызывающем потоке.
+    with _application(path) as (bot, dp):
+        _serve_webhook(bot, dp, path)
 
-    # Инициализация сервисов
-    admin_service = AdminService(default_chat_id=CHAT_ID)
-    bot_state_service = BotStateService(default_chat_id=CHAT_ID)
-    poll_service = PollService()
 
-    # Инициализация бота и диспетчера
-    bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-
-    # Планировщик задач
-    scheduler = AsyncIOScheduler(timezone=SCHEDULER_TIMEZONE)
-
-    # Сохраняем сервисы и планировщик в workflow_data для доступа из handlers
-    dp.workflow_data.update(
-        {
-            "admin_service": admin_service,
-            "bot_state_service": bot_state_service,
-            "poll_service": poll_service,
-            "scheduler": scheduler,
-        }
-    )
-
-    # Регистрация обработчиков
-    register_handlers(dp, bot)
-
-    # Определяем путь webhook (секретный если не указан явно)
-    effective_webhook_path = (
-        WEBHOOK_PATH if WEBHOOK_PATH else generate_webhook_secret_path(TOKEN)
-    )
-
-    # Регистрируем startup/shutdown
-    async def startup_handler():
-        await on_startup(
-            bot, scheduler, bot_state_service, poll_service, effective_webhook_path
-        )
-
-    async def shutdown_handler():
-        await on_shutdown(
-            bot, scheduler, bot_state_service, poll_service, is_webhook=True
-        )
-
-    dp.startup.register(startup_handler)
-    dp.shutdown.register(shutdown_handler)
-
+def _serve_webhook(bot: Bot, dp: Dispatcher, effective_webhook_path: str) -> None:
     # Создаём middleware для проверки безопасности webhook
     @middleware
     async def security_middleware(

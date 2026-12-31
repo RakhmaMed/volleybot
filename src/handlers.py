@@ -65,6 +65,7 @@ from .db import (
     update_player_and_fund_balance_atomic,
     update_player_and_transaction_atomic,
 )
+from .db2 import DB
 from .scheduler import refresh_scheduler
 from .services import AdminService, BotStateService, PollService
 from .services.game_cancellation import CancellationPlan, plan_cancellation
@@ -174,11 +175,9 @@ async def setup_bot_commands(bot: Bot) -> None:
 
 
 def _format_player_subscription_labels(
-    player_id: int, poll_templates: list[PollTemplate] | None = None
+    player_id: int, poll_templates: list[PollTemplate]
 ) -> list[str]:
     """Возвращает названия залов, где у игрока есть абонемент."""
-    if poll_templates is None:
-        poll_templates = get_poll_templates()
 
     labels: list[str] = []
     for template in poll_templates:
@@ -194,7 +193,7 @@ def _format_player_subscription_labels(
 
 
 def _format_player_subscription_text(
-    player_id: int, poll_templates: list[PollTemplate] | None = None
+    player_id: int, poll_templates: list[PollTemplate]
 ) -> str:
     """Форматирует абонементы игрока для HTML-ответа."""
     labels = _format_player_subscription_labels(player_id, poll_templates)
@@ -203,9 +202,7 @@ def _format_player_subscription_text(
     return ", ".join(escape_html(label) for label in labels)
 
 
-def _format_player_detail(
-    p: dict, poll_templates: list[PollTemplate] | None = None
-) -> str:
+def _format_player_detail(p: dict, poll_templates: list[PollTemplate]) -> str:
     """Форматирует подробную информацию об одном игроке (HTML)."""
     link = format_player_link(p)
     player_id = int(p["id"])
@@ -251,10 +248,9 @@ def _format_poll_reference_line(template: PollTemplate) -> str:
 
 
 def _find_poll_template(
-    identifier: str,
+    identifier: str, poll_templates: list[PollTemplate]
 ) -> tuple[PollTemplate | None, list[PollTemplate]]:
     """Ищет шаблон опроса по id, точному имени или уникальной подстроке."""
-    poll_templates = get_poll_templates()
 
     if identifier.isdigit():
         poll_id = int(identifier)
@@ -477,13 +473,14 @@ def _format_hall_wizard_summary(template: CompletedHallForm) -> str:
     )
 
 
-def register_handlers(dp: Dispatcher, bot: Bot) -> None:
+def register_handlers(dp: Dispatcher, bot: Bot, db: DB) -> None:
     """
     Регистрирует все обработчики команд.
 
     Args:
         dp: Диспетчер бота
         bot: Экземпляр бота
+        db: Общее соединение с БД
     """
 
     # Создаём роутер для обработчиков
@@ -565,7 +562,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
     async def _is_guest_vote(chat_id: int, user_id: int) -> bool:
         """Определяет гостевой статус голоса по ручному флагу и членству в группе."""
-        player = get_player_info(user_id)
+        player = get_player_info(db, user_id)
         manual_guest = bool(player and player.get("is_guest"))
         membership = await _resolve_group_membership(chat_id, user_id)
         if membership is None:
@@ -576,14 +573,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     async def losiento_handler(message: Message) -> None:
         """Отправляет видео 'lo siento' по очереди из списка."""
         try:
-            video_list = load_state("video_losiento_list", [])
-            index = load_state("video_losiento_index", 0)
+            video_list = load_state(db, "video_losiento_list", [])
+            index = load_state(db, "video_losiento_index", 0)
 
             if video_list:
                 if index >= len(video_list):
                     index = 0
                 await message.answer_video(video_list[index])
-                save_state("video_losiento_index", index + 1)
+                save_state(db, "video_losiento_index", index + 1)
             else:
                 await message.answer("😔 Видео losiento пока нет.")
         except Exception:
@@ -602,14 +599,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     async def gay_handler(message: Message) -> None:
         """Отправляет видео 'gay' по очереди из списка."""
         try:
-            video_list = load_state("video_gay_list", [])
-            index = load_state("video_gay_index", 0)
+            video_list = load_state(db, "video_gay_list", [])
+            index = load_state(db, "video_gay_index", 0)
 
             if video_list:
                 if index >= len(video_list):
                     index = 0
                 await message.answer_video(video_list[index])
-                save_state("video_gay_index", index + 1)
+                save_state(db, "video_gay_index", index + 1)
             else:
                 await message.answer(
                     "😔 Видео gay пока нет. Пришли мне видео с подписью 'gay'!"
@@ -659,7 +656,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     f"ℹ️ Бот уже включен. Команда /start от администратора @{user.username} (ID: {user.id})"
                 )
             else:
-                create_backup("bot_start_command")
+                create_backup(db, "bot_start_command")
                 bot_state_service.set_enabled(True)
                 await message.reply(
                     "✅ Бот включен. Опросы будут создаваться по расписанию."
@@ -714,7 +711,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     f"ℹ️ Бот уже выключен. Команда /stop от администратора @{user.username} (ID: {user.id})"
                 )
             else:
-                create_backup("bot_stop_command")
+                create_backup(db, "bot_stop_command")
                 bot_state_service.set_enabled(False)
                 await message.reply(
                     "⏸️ Бот выключен. Опросы не будут создаваться до включения."
@@ -815,7 +812,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 logging.warning("⚠️ Сетевая ошибка при отправке rate limit сообщения")
             return
 
-        poll_templates = get_poll_templates()
+        poll_templates = get_poll_templates(db)
         if not poll_templates:
             try:
                 await message.reply("📅 Расписание опросов пока не настроено.")
@@ -894,8 +891,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         if is_admin:
             # Администратор видит кассу и всех с ненулевым балансом
-            fund = get_fund_balance()
-            players = get_players_with_balance()
+            fund = get_fund_balance(db)
+            players = get_players_with_balance(db)
             text = f"🏦 <b>Касса:</b> {fund} ₽\n\n"
             if not players:
                 text += "💰 Все балансы на нуле. Долгов нет!"
@@ -936,7 +933,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             text += transfer_details_note
         else:
             # Обычный пользователь видит только свой баланс
-            player = get_player_balance(user.id)
+            player = get_player_balance(db, user.id)
             if player:
                 balance = player["balance"]
                 if balance == 0:
@@ -1011,7 +1008,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if hall is None:
             return f"❌ Зал с ID {poll_template_id} не найден."
 
-        player = get_player_info(target_user_id)
+        player = get_player_info(db, target_user_id)
         if player is None:
             return f"❌ Игрок с ID {target_user_id} не найден."
 
@@ -1023,8 +1020,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 f"<b>{hall_label}</b>."
             )
 
-        create_backup("subs_command")
-        status = add_poll_subscription(poll_template_id, target_user_id)
+        create_backup(db, "subs_command")
+        status = add_poll_subscription(db, poll_template_id, target_user_id)
         if status == "success":
             return (
                 f"✅ Абонемент добавлен.\n"
@@ -1087,7 +1084,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         target_user_id: int | None = None
         if search_query.isdigit():
             target_user_id = int(search_query)
-            if get_player_info(target_user_id) is None:
+            if get_player_info(db, target_user_id) is None:
                 await safe_reply(
                     message,
                     f"❌ Игрок с ID {target_user_id} не найден.",
@@ -1097,7 +1094,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return
         else:
             clean_query = search_query.lstrip("@")
-            players = find_player_by_name(clean_query)
+            players = find_player_by_name(db, clean_query)
             if not players:
                 await safe_reply(
                     message,
@@ -1183,7 +1180,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        poll_templates = get_poll_templates()
+        poll_templates = get_poll_templates(db)
         if not poll_templates:
             await safe_reply(
                 message,
@@ -1192,7 +1189,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        players = get_all_players()
+        players = get_all_players(db)
         players_by_id = {p["id"]: p for p in players if "id" in p}
 
         days_ru = {
@@ -1284,7 +1281,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         if len(args) == 1:
             month = datetime.now().strftime("%Y-%m")
-            stats = get_stats_summary(month)
+            stats = get_stats_summary(db, month)
             text = (
                 f"📊 <b>Статистика за {month}</b>\n\n"
                 f"Игры: <b>{stats['games_count']}</b>\n"
@@ -1301,7 +1298,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
         elif len(args) >= 3 and args[1] == "month":
             month = args[2]
-            stats = get_stats_summary(month)
+            stats = get_stats_summary(db, month)
             text = (
                 f"📊 <b>Статистика за {escape_html(month)}</b>\n\n"
                 f"Игры: <b>{stats['games_count']}</b>\n"
@@ -1319,7 +1316,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             identifier = args[2]
             if len(args) >= 4:
                 month = args[3]
-            template, partial_matches = _find_poll_template(identifier)
+            template, partial_matches = _find_poll_template(
+                identifier, get_poll_templates(db)
+            )
             if template is None:
                 if partial_matches:
                     lines = [
@@ -1344,7 +1343,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     action_name="reply to /stats poll not found",
                 )
                 return
-            stats = get_poll_stats(template["id"], month)
+            stats = get_poll_stats(db, template["id"], month)
             period = month or "всё время"
             text = (
                 f"🏐 <b>Статистика зала</b>\n\n"
@@ -1370,7 +1369,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 if identifier.isdigit():
                     target_user_id = int(identifier)
                 else:
-                    players = find_player_by_name(identifier)
+                    players = find_player_by_name(db, identifier)
                     if not players:
                         await safe_reply(
                             message,
@@ -1392,8 +1391,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                         )
                         return
                     target_user_id = int(players[0]["id"])
-            player = get_player_info(target_user_id)
-            stats = get_player_stats(target_user_id, month)
+            player = get_player_info(db, target_user_id)
+            stats = get_player_stats(db, target_user_id, month)
             player_name = (
                 format_player_link(player, target_user_id)
                 if player
@@ -1442,7 +1441,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     def _get_hall_by_id(poll_template_id: int) -> PollTemplate | None:
         """Возвращает шаблон зала по ID."""
         return next(
-            (p for p in get_poll_templates() if p["id"] == poll_template_id), None
+            (p for p in get_poll_templates(db) if p["id"] == poll_template_id), None
         )
 
     def _hall_name_conflicts(name: str, current_id: int | None = None) -> bool:
@@ -1450,7 +1449,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         normalized = name.strip()
         return any(
             template["name"].strip() == normalized and template["id"] != current_id
-            for template in get_poll_templates()
+            for template in get_poll_templates(db)
         )
 
     async def _refresh_hall_scheduler() -> None:
@@ -1458,11 +1457,11 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         scheduler = dp.workflow_data["scheduler"]
         bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
         poll_service: PollService = dp.workflow_data["poll_service"]
-        refresh_scheduler(scheduler, bot, bot_state_service, poll_service)
+        refresh_scheduler(scheduler, bot, bot_state_service, poll_service, db=db)
 
     async def _show_hall_list(message: Message) -> None:
         """Показывает список залов."""
-        poll_templates = get_poll_templates()
+        poll_templates = get_poll_templates(db)
         if not poll_templates:
             await safe_reply(
                 message,
@@ -1651,8 +1650,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         template["enabled"] = 1 if enabled else 0
-        create_backup("hall_command")
-        saved_id = save_poll_template(template, match_by="id")
+        create_backup(db, "hall_command")
+        saved_id = save_poll_template(db, template, match_by="id")
         if saved_id is None:
             await safe_reply(
                 message,
@@ -1701,9 +1700,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         args = (command.args or "").split()
         adding = command.command == "cancel_game"
         if adding and not args:
-            names = {p["id"]: p["name"] for p in get_poll_templates()}
+            names = {p["id"]: p["name"] for p in get_poll_templates(db)}
             lines = []
-            for day, hall_id in get_game_skips():
+            for day, hall_id in get_game_skips(db):
                 if day >= today.isoformat():
                     label = (
                         "все залы"
@@ -1739,7 +1738,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             label = f"{hall['name']} (ID {hall_id})"
 
         if adding:
-            plan = plan_cancellation(args[0], hall_id)
+            plan = plan_cancellation(db, args[0], hall_id)
             if plan is not None:
                 token = _refund_token(plan, message.chat.id, user.id)
                 keyboard = InlineKeyboardMarkup(
@@ -1760,27 +1759,29 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     action_name="preview closed game refunds",
                 )
                 return
-            if game_date < today and not get_regular_games_for_date(args[0], hall_id):
+            if game_date < today and not get_regular_games_for_date(
+                db, args[0], hall_id
+            ):
                 await reply(
                     "На эту дату игр не найдено или они уже отменены. Балансы не изменены."
                 )
                 return
 
-        if hall_id is not None and (args[0], None) in get_game_skips():
+        if hall_id is not None and (args[0], None) in get_game_skips(db):
             await reply(
                 f"На {game_date} отменены все игры. Снять все отмены: /unskip {game_date}"
             )
             return
 
         change = add_game_skip if adding else remove_game_skip
-        if not change(args[0], hall_id):
+        if not change(db, args[0], hall_id):
             await reply("Эта отмена уже записана." if adding else "Такой отмены нет.")
             return
 
         await _refresh_hall_scheduler()
         action = "Исключение добавлено" if adding else "Отмена снята"
         text = f"✅ {action}: {game_date} (МСК) — {label}."
-        monthly = get_monthly_game_by_target_month(game_date.strftime("%Y-%m"))
+        monthly = get_monthly_game_by_target_month(db, game_date.strftime("%Y-%m"))
         if monthly and monthly["status"] == "closed":
             text += "\n⚠️ Абонемент уже рассчитан. Списания не изменены."
         if adding:
@@ -1817,18 +1818,18 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             await reject("Некорректная команда.")
             return
 
-        plan = plan_cancellation(day, hall_id)
+        plan = plan_cancellation(db, day, hall_id)
         if plan is None or token != _refund_token(plan, message.chat.id, user.id):
             await reject(
                 "Расчёт устарел или создан другим администратором. Повторите /cancel_game."
             )
             return
-        if not create_backup("cancel_game"):
+        if not create_backup(db, "cancel_game"):
             await reject("Не удалось создать резервную копию. Балансы не изменены.")
             return
         try:
             refund_closed_games_atomic(
-                day, hall_id, tuple(pid for pid, _ in plan.games), plan.refunds
+                db, day, hall_id, tuple(pid for pid, _ in plan.games), plan.refunds
             )
         except (sqlite3.Error, ValueError):
             logging.getLogger(__name__).exception("Ошибка возврата за игры %s", day)
@@ -2076,8 +2077,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        create_backup("hall_command")
+        create_backup(db, "hall_command")
         saved_id = save_poll_template(
+            db,
             save_template,
             match_by="id" if mode == "edit" else "name",
         )
@@ -2145,7 +2147,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        existing_game = get_monthly_game_by_target_month(target_month)
+        existing_game = get_monthly_game_by_target_month(db, target_month)
         if existing_game is not None:
             await safe_reply(
                 message,
@@ -2157,7 +2159,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        if get_open_monthly_game() is not None:
+        if get_open_monthly_game(db) is not None:
             await safe_reply(
                 message,
                 "ℹ️ Другой месячный опрос уже открыт.",
@@ -2214,7 +2216,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         poll_service: PollService = dp.workflow_data["poll_service"]
-        monthly_game = get_open_monthly_game()
+        monthly_game = get_open_monthly_game(db)
         if monthly_game is None:
             await safe_reply(
                 message,
@@ -2233,7 +2235,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
         scheduler: AsyncIOScheduler = dp.workflow_data["scheduler"]
         bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
-        refresh_scheduler(scheduler, bot, bot_state_service, poll_service)
+        refresh_scheduler(scheduler, bot, bot_state_service, poll_service, db=db)
         await safe_reply(
             message,
             "✅ Месячный опрос закрыт. Расчёт абонемента выполнен.",
@@ -2311,6 +2313,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             target_user_id = target_user.id
             # Гарантируем наличие игрока в базе при ответе на сообщение
             ensure_player(
+                db,
                 user_id=target_user_id,
                 name=target_user.username,
                 fullname=target_user.full_name,
@@ -2346,7 +2349,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 # Проверяем, не является ли запрос ID игрока
                 if search_query.isdigit():
                     target_user_id = int(search_query)
-                    player = get_player_balance(target_user_id)
+                    player = get_player_balance(db, target_user_id)
                     if player:
                         target_name = (
                             player["fullname"]
@@ -2363,7 +2366,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 else:
                     # Поиск по имени или @username (убираем @ если есть)
                     clean_query = search_query.lstrip("@")
-                    players = find_player_by_name(clean_query)
+                    players = find_player_by_name(db, clean_query)
                     if not players:
                         await safe_reply(
                             message,
@@ -2467,12 +2470,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         admin_name = f"@{user.username}" if user.username else f"ID:{user.id}"
         description = f"Оплата (admin: {admin_name})"
 
-        if update_player_and_fund_balance_atomic(target_user_id, amount, description):
-            new_balance_data = get_player_balance(target_user_id)
+        if update_player_and_fund_balance_atomic(
+            db, target_user_id, amount, description
+        ):
+            new_balance_data = get_player_balance(db, target_user_id)
             new_balance = (
                 new_balance_data["balance"] if new_balance_data else "неизвестно"
             )
-            fund = get_fund_balance()
+            fund = get_fund_balance(db)
             player_link = format_player_link(new_balance_data, target_user_id)
             try:
                 await message.reply(
@@ -2497,8 +2502,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     async def _handle_hall_payment(message: Message, user: User) -> None:
         """Обработка команды /pay Оплата зала."""
         current_month = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%Y-%m")
-        unpaid = get_unpaid_halls(current_month)
-        skips = get_game_skips()
+        unpaid = get_unpaid_halls(db, current_month)
+        skips = get_game_skips(db)
 
         if not unpaid:
             await safe_reply(
@@ -2526,7 +2531,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 [InlineKeyboardButton(text=label, callback_data=callback_data)]
             )
 
-        fund = get_fund_balance()
+        fund = get_fund_balance(db)
         lines.append(f"\n🏦 Касса: <b>{fund} ₽</b>")
         if not keyboard:
             await safe_reply(message, "Нет игр к оплате.", action_name="no games to pay")
@@ -2583,8 +2588,10 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         admin_name = f"@{user.username}" if user.username else f"ID:{user.id}"
         description = f"Восстановление (admin: {admin_name})"
 
-        if update_player_and_transaction_atomic(target_user_id, amount, description):
-            new_balance_data = get_player_balance(target_user_id)
+        if update_player_and_transaction_atomic(
+            db, target_user_id, amount, description
+        ):
+            new_balance_data = get_player_balance(db, target_user_id)
             new_balance = (
                 new_balance_data["balance"] if new_balance_data else "неизвестно"
             )
@@ -2630,7 +2637,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     action_name="reply to /player rename usage",
                 )
                 return
-            player = get_player_info(target_user.id) or {"id": target_user.id}
+            player = get_player_info(db, target_user.id) or {"id": target_user.id}
         else:
             parts = payload.split(maxsplit=1)
             if len(parts) < 2:
@@ -2643,10 +2650,10 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return
             query, new_fullname = parts[0], parts[1].strip()
             if query.isdigit():
-                player = get_player_info(int(query))
+                player = get_player_info(db, int(query))
             else:
                 clean_query = query.lstrip("@")
-                players = find_player_by_name(clean_query) if clean_query else []
+                players = find_player_by_name(db, clean_query) if clean_query else []
                 if len(players) > 1:
                     lines = [
                         "❓ Найдено несколько игроков. Повторите команду с ID нужного игрока:",
@@ -2674,14 +2681,15 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return
 
         player_id = int(player["id"])
-        create_backup("player_rename_command")
+        create_backup(db, "player_rename_command")
         if target_user:
             ensure_player(
+                db,
                 user_id=target_user.id,
                 name=target_user.username,
                 fullname=target_user.full_name,
             )
-        if not rename_player(player_id, new_fullname):
+        if not rename_player(db, player_id, new_fullname):
             await safe_reply(
                 message,
                 "❌ Не удалось переименовать игрока.",
@@ -2731,13 +2739,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if message.reply_to_message and message.reply_to_message.from_user:
             target_user = message.reply_to_message.from_user
             ensure_player(
+                db,
                 user_id=target_user.id,
                 name=target_user.username,
                 fullname=target_user.full_name,
             )
-            p = get_player_info(target_user.id)
+            p = get_player_info(db, target_user.id)
             if p:
-                text = _format_player_detail(p)
+                text = _format_player_detail(p, get_poll_templates(db))
                 await safe_reply(
                     message,
                     text,
@@ -2760,9 +2769,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 pass
             elif search_query.isdigit():
                 pid = int(search_query)
-                p = get_player_info(pid)
+                p = get_player_info(db, pid)
                 if p:
-                    text = _format_player_detail(p)
+                    text = _format_player_detail(p, get_poll_templates(db))
                     await safe_reply(
                         message,
                         text,
@@ -2779,7 +2788,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return
             else:
                 clean_query = search_query.lstrip("@")
-                players = find_player_by_name(clean_query)
+                players = find_player_by_name(db, clean_query)
                 if not players:
                     await safe_reply(
                         message,
@@ -2788,9 +2797,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     )
                     return
                 if len(players) == 1:
-                    p = get_player_info(players[0]["id"])
+                    p = get_player_info(db, players[0]["id"])
                     if p:
-                        text = _format_player_detail(p)
+                        text = _format_player_detail(p, get_poll_templates(db))
                         await safe_reply(
                             message,
                             text,
@@ -2834,7 +2843,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return
 
         # 3. Без аргументов — список всех игроков (кратко)
-        all_players = get_all_players()
+        all_players = get_all_players(db)
         if not all_players:
             await safe_reply(
                 message,
@@ -2844,7 +2853,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         lines = [f"👥 <b>Игроки</b> ({len(all_players)}) — кратко:\n"]
-        poll_templates = get_poll_templates()
+        poll_templates = get_poll_templates(db)
         for p in all_players:
             link = format_player_link(p)
             balance = p.get("balance", 0)
@@ -2908,6 +2917,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if message.reply_to_message and message.reply_to_message.from_user:
             target_user = message.reply_to_message.from_user
             ensure_player(
+                db,
                 user_id=target_user.id,
                 name=target_user.username,
                 fullname=target_user.full_name,
@@ -2926,7 +2936,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         if search_query.isdigit():
             player_id = int(search_query)
-            if get_player_info(player_id) is None:
+            if get_player_info(db, player_id) is None:
                 await safe_reply(
                     message,
                     f"❌ Игрок с ID {player_id} не найден.",
@@ -2936,7 +2946,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 return None
             return player_id
 
-        players = find_player_by_name(search_query.lstrip("@"))
+        players = find_player_by_name(db, search_query.lstrip("@"))
         if not players:
             await safe_reply(
                 message,
@@ -2975,15 +2985,15 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         return None
 
     def _set_guest_status_result_text(player_id: int, is_guest: bool) -> str:
-        player = get_player_info(player_id)
+        player = get_player_info(db, player_id)
         if player is None:
             return f"❌ Игрок с ID {player_id} не найден."
 
-        create_backup("guest_command")
-        if not set_player_guest(player_id, is_guest):
+        create_backup(db, "guest_command")
+        if not set_player_guest(db, player_id, is_guest):
             return "❌ Не удалось изменить гостевой статус."
 
-        updated = get_player_info(player_id) or player
+        updated = get_player_info(db, player_id) or player
         player_link = format_player_link(updated, player_id)
         if is_guest:
             return f"✅ Игрок {player_link} помечен как гость."
@@ -3002,7 +3012,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         action = parts[1].lower() if len(parts) >= 2 else "list"
 
         if action in {"list", "список"}:
-            guests = get_guest_players()
+            guests = get_guest_players(db)
             if not guests:
                 await safe_reply(
                     message,
@@ -3069,6 +3079,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         if message.reply_to_message and message.reply_to_message.from_user:
             target_user = message.reply_to_message.from_user
             ensure_player(
+                db,
                 user_id=target_user.id,
                 name=target_user.username,
                 fullname=target_user.full_name,
@@ -3082,7 +3093,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 target_user_id = int(search_query)
             else:
                 clean_query = search_query.lstrip("@")
-                players = find_player_by_name(clean_query)
+                players = find_player_by_name(db, clean_query)
                 if not players:
                     await safe_reply(
                         message,
@@ -3118,7 +3129,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        new_status = toggle_player_ball_donate(target_user_id)
+        new_status = toggle_player_ball_donate(db, target_user_id)
         if new_status is None:
             await safe_reply(
                 message,
@@ -3127,7 +3138,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        player = get_player_info(target_user_id)
+        player = get_player_info(db, target_user_id)
         player_link = format_player_link(player, target_user_id)
         status_text = "включён" if new_status else "выключен"
         ball_text = "да" if new_status else "нет"
@@ -3322,7 +3333,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        p = get_player_info(player_id)
+        p = get_player_info(db, player_id)
         if not p:
             await safe_answer_callback(
                 callback_query,
@@ -3332,7 +3343,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        text = _format_player_detail(p)
+        text = _format_player_detail(p, get_poll_templates(db))
         await safe_edit_message_text(
             callback_query.message,
             text,
@@ -3416,22 +3427,22 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         if update_fund:
             success = update_player_and_fund_balance_atomic(
-                target_user_id, amount, description
+                db, target_user_id, amount, description
             )
         else:
             success = update_player_and_transaction_atomic(
-                target_user_id, amount, description
+                db, target_user_id, amount, description
             )
 
         if success:
-            new_balance_data = get_player_balance(target_user_id)
+            new_balance_data = get_player_balance(db, target_user_id)
             new_balance = (
                 new_balance_data["balance"] if new_balance_data else "неизвестно"
             )
             player_link = format_player_link(new_balance_data, target_user_id)
 
             if update_fund:
-                fund = get_fund_balance()
+                fund = get_fund_balance(db)
                 result_text = (
                     f"✅ Баланс игрока {player_link} изменен на {amount} ₽.\n"
                     f"💰 Текущий баланс: <b>{new_balance} ₽</b>\n"
@@ -3549,7 +3560,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
         poll_name = hall["name"]
         cost_per_game = hall["cost_per_game"]
-        games_in_month, _ = monthly_game_schedule(hall, month, get_game_skips())
+        games_in_month, _ = monthly_game_schedule(hall, month, get_game_skips(db))
         monthly_rent = cost_per_game * games_in_month
         if monthly_rent <= 0:
             await safe_answer_callback(
@@ -3561,10 +3572,10 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         # Записываем оплату атомарно
-        ensure_player(user_id=user.id, name=user.username, fullname=user.full_name)
+        ensure_player(db, user_id=user.id, name=user.username, fullname=user.full_name)
 
         payment_result = record_hall_payment_atomic(
-            user.id, poll_template_id, month, monthly_rent, poll_name
+            db, user.id, poll_template_id, month, monthly_rent, poll_name
         )
         if payment_result == "duplicate":
             await safe_answer_callback(
@@ -3583,7 +3594,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        fund = get_fund_balance()
+        fund = get_fund_balance(db)
         hall_label = _format_hall_label(hall)
 
         result_text = (
@@ -3628,7 +3639,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         # Гарантируем наличие игрока в базе при голосовании
-        ensure_player(user_id=user.id, name=user.username, fullname=user.full_name)
+        ensure_player(db, user_id=user.id, name=user.username, fullname=user.full_name)
 
         logging.info(
             f"🗳️ Получен ответ от пользователя @{user.username or 'unknown'} "
@@ -3647,7 +3658,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         if data.kind == "monthly_subscription":
             data.monthly_votes[user.id] = selected
-            save_monthly_vote(poll_id, user.id, selected)
+            save_monthly_vote(db, poll_id, user.id, selected)
             poll_service.persist_state()
             return
 

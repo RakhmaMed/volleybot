@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from returns.result import Failure, Success
 
-from src import db, db2, db_admin
+from src import db2, db_admin
 from src.db_schema import prepare_database, validate_database
 from src.types import InvariantViolation
 
@@ -119,8 +119,38 @@ def test_cli_reports_integrity_and_broken_links_together(
     assert "integrity_check" in message and "players" in message
     assert "foreign_key_check" in message and "poll_subscriptions" in message
     # При обычном старте и чтении кассы всю историю заново не сканируем.
-    db.init_db()
-    assert db.get_fund_balance() == 0
+    with closing(db2.DB(temp_db)) as reopened:
+        assert db2.get_fund_balance(reopened) == Success(0)
+    assert temp_db.read_bytes() == before
+
+
+def test_validate_blocks_inconsistent_hall_prices_only_before_deploy(
+    test_db: db2.DB, temp_db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Бесплатная игра допустима и в арендованном зале. Обратная комбинация
+    # недопустима даже у выключенного шаблона, который могут включить позже.
+    test_db.conn.executescript("""
+        INSERT INTO poll_templates(id, name, message, cost, cost_per_game) VALUES
+            (1, 'Бесплатный', 'Игра', 0, 0), (2, 'Аренда', 'Игра', 0, 900),
+            (3, 'Платный', 'Игра', 150, 1200);
+    """)
+    validate_database(temp_db)
+    test_db.conn.executescript("""
+        INSERT INTO poll_templates(id, name, message, cost, cost_per_game, enabled) VALUES
+            (4, 'Среда', 'Игра', 150, 0, 1), (5, 'Пятница', 'Игра', 200, 0, 0);
+    """)
+    before = temp_db.read_bytes()
+    with pytest.raises(SystemExit) as error:
+        db_admin.main(["validate", str(temp_db)])
+    assert error.value.code == 1
+    message = capsys.readouterr().err
+    assert "если cost_per_game = 0, то cost тоже должен быть 0" in message
+    assert "id=4, Среда, cost=150, cost_per_game=0" in message
+    assert "id=5, Пятница, cost=200, cost_per_game=0" in message
+    assert "Аренда" not in message
+    # Обычное открытие не сканирует тарифы, а валидатор их не исправляет.
+    with closing(db2.DB(temp_db)) as reopened:
+        assert db2.get_fund_balance(reopened) == Success(0)
     assert temp_db.read_bytes() == before
 
 
@@ -175,9 +205,7 @@ def test_fund_must_be_integer_text_at_validation_and_startup(
     with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
         validate_database(temp_db)
     with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.init_db()
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db2.DB(str(temp_db))
+        db2.DB(temp_db)
     assert temp_db.read_bytes() == before
 
 
@@ -191,9 +219,8 @@ def test_two_fund_records_are_ambiguous(test_db: db2.DB, temp_db: Path) -> None:
     """)
     with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
         validate_database(temp_db)
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.get_fund_balance()
-    assert isinstance(db2.get_fund_balance(test_db).failure(), InvariantViolation)
+    error = db2.get_fund_balance(test_db).failure()
+    assert isinstance(error, InvariantViolation) and "fund_balance" in error.detail
 
 
 def test_validate_includes_committed_wal(test_db: db2.DB, temp_db: Path) -> None:
@@ -227,10 +254,9 @@ def test_prepare_does_not_publish_fractional_fund(
 @pytest.mark.parametrize(
     "damage", ["DELETE FROM kv_store", "UPDATE kv_store SET value = '12.50'"]
 )
-def test_broken_fund_after_startup_blocks_payments_in_both_apis(
+def test_broken_fund_after_startup_blocks_payments(
     test_db: db2.DB, temp_db: Path, damage: str
 ) -> None:
-    db.init_db()
     conn = test_db.conn
     conn.execute("INSERT INTO players(id, balance) VALUES (1, -300)")
     conn.execute(
@@ -241,15 +267,6 @@ def test_broken_fund_after_startup_blocks_payments_in_both_apis(
 
     # Файл был исправен при открытии, но теперь нельзя ни показать выдуманный
     # ноль, ни отсчитать от него платёж. Проверяем также сводку для /stats.
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.get_fund_balance()
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.get_stats_summary()
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.update_fund_balance(300)
-    assert not db.update_player_and_fund_balance_atomic(1, 300, "Оплата")
-    assert db.record_hall_payment_atomic(1, 1, "2025-02", 6000, "Зал") == "error"
-
     for result in (
         db2.get_fund_balance(test_db),
         db2.get_stats_summary(test_db),
@@ -258,7 +275,8 @@ def test_broken_fund_after_startup_blocks_payments_in_both_apis(
         db2.record_hall_payment_atomic(test_db, 1, 1, "2025-02", 6000, "Зал"),
     ):
         assert isinstance(result, Failure)
-        assert isinstance(result.failure(), InvariantViolation)
+        error = result.failure()
+        assert isinstance(error, InvariantViolation) and "fund_balance" in error.detail
 
     # Баланс игрока и аренда записываются до кассы. Ни один из этих шагов
     # не должен сохраниться при отказе, как и попытка исправить саму кассу.
@@ -276,10 +294,6 @@ def test_json_state_cannot_recreate_the_fund(test_db: db2.DB, temp_db: Path) -> 
     # default и UPSERT не должны обходить запрет на подстановку нуля.
     test_db.conn.execute("DELETE FROM kv_store WHERE key = 'fund_balance'")
     before = temp_db.read_bytes()
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.load_state("fund_balance", default=0)
-    with pytest.raises(sqlite3.DatabaseError, match="fund_balance"):
-        db.save_state("fund_balance", 0)
     load = db2.load_state(test_db, "fund_balance", default=0)
     save = db2.save_state(test_db, "fund_balance", 0)
     assert isinstance(load.failure(), InvariantViolation)
@@ -287,17 +301,18 @@ def test_json_state_cannot_recreate_the_fund(test_db: db2.DB, temp_db: Path) -> 
     assert temp_db.read_bytes() == before
 
 
-def test_negative_fund_is_valid_for_both_apis(test_db: db2.DB, temp_db: Path) -> None:
+def test_negative_fund_survives_reopening_and_new_payments(
+    test_db: db2.DB, temp_db: Path
+) -> None:
     # После аренды денег может не хватать. Минус — полноценный остаток,
     # а не повод остановить запуск или начать расчёт заново с нуля.
-    db.update_fund_balance(2500)
-    db.ensure_player(1)
-    hall = db.save_poll_template({"name": "Зал", "message": "Игра"})
-    assert hall is not None
+    assert db2.update_fund_balance(test_db, 2500) == Success(None)
+    assert db2.ensure_player(test_db, 1) == Success(None)
+    hall = db2.save_poll_template(test_db, {"name": "Зал", "message": "Игра"}).unwrap()
     payment = db2.record_hall_payment_atomic(test_db, 1, hall, "2025-02", 6000, "Зал")
     assert payment == Success(None)
     validate_database(temp_db)
-    db.init_db()
-    assert db2.get_fund_balance(test_db) == Success(-3500)
+    with closing(db2.DB(temp_db)) as reopened:
+        assert db2.get_fund_balance(reopened) == Success(-3500)
     assert db2.update_fund_balance(test_db, 300) == Success(None)
-    assert db.get_fund_balance() == -3200
+    assert db2.get_fund_balance(test_db) == Success(-3200)
