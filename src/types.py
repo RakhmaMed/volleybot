@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, NotRequired, TypedDict
@@ -26,6 +24,7 @@ class ConstraintKind(StrEnum):
     UNIQUE = "unique"
     NOT_NULL = "not null"
     CHECK = "check"
+    DATATYPE = "datatype"
     PRIMARY_KEY = "primary key"
     FOREIGN_KEY = "foreign key"
 
@@ -76,8 +75,11 @@ type DBResult[T] = Result[T, DBError]
 
 # --- Player Types ---
 
+type PlayerId = int
+
+
 class Player(TypedDict):
-    id: int
+    id: PlayerId
     name: str | None
     fullname: str | None
     ball_donate: bool
@@ -148,11 +150,25 @@ class GameInfo(TypedDict):
 
 # --- Poll Types ---
 
-class PollTemplateRequired(TypedDict):
-    """Обязательные поля шаблона опроса."""
+type PollTemplateId = int
+type SubscribersByTemplateId = dict[PollTemplateId, list[PlayerId]]
 
-    id: int  # Стабильный идентификатор шаблона
+# В модели сохранённого опроса индекс проверяет Pydantic (StrictInt),
+# а в расчётах и после проверки JSON достаточно обычного int.
+type MonthlyVotes[OptionIndex: int = int] = dict[PlayerId, list[OptionIndex]]
+type VotersByHallName = dict[str, set[PlayerId]]
+type HallNamesByPlayer = dict[PlayerId, list[str]]
+
+# Дата по Москве в формате YYYY-MM-DD; None отменяет игры во всех залах.
+type GameSkips = list[tuple[str, PollTemplateId | None]]
+
+
+class PollTemplate(TypedDict):
+    """Сохранённый шаблон со всеми полями и списком подписчиков."""
+
+    id: PollTemplateId  # Стабильный идентификатор шаблона
     name: str  # Уникальное отображаемое имя
+    place: str | None
     message: str  # Текст сообщения
     open_day: str  # День открытия опроса (mon, tue, wed, ...)
     open_hour_utc: int  # Час открытия (UTC)
@@ -160,18 +176,12 @@ class PollTemplateRequired(TypedDict):
     game_day: str  # День игры
     game_hour_utc: int  # Час игры (UTC)
     game_minute_utc: int  # Минута игры (UTC)
-
-
-class PollTemplate(PollTemplateRequired, total=False):
-    """Полная структура шаблона опроса из БД."""
-
-    place: str
     cost: int
     cost_per_game: int
     enabled: int
     created_at: str
     updated_at: str
-    subs: list[int]
+    subs: list[PlayerId]
 
 
 class PollTemplateInput(TypedDict):
@@ -179,8 +189,8 @@ class PollTemplateInput(TypedDict):
 
     name: str
     message: str
-    id: NotRequired[int]
-    place: NotRequired[str]
+    id: NotRequired[PollTemplateId]
+    place: NotRequired[str | None]
     open_day: NotRequired[str]
     open_hour_utc: NotRequired[int]
     open_minute_utc: NotRequired[int]
@@ -190,7 +200,24 @@ class PollTemplateInput(TypedDict):
     cost: NotRequired[int]
     cost_per_game: NotRequired[int]
     enabled: NotRequired[int]
-    subs: NotRequired[list[int]]
+    subs: NotRequired[list[PlayerId]]
+
+
+class CompletedHallForm(TypedDict):
+    """Данные мастера после проверки всех шагов, время ещё московское."""
+
+    name: str
+    place: str | None
+    message: str
+    game_day_msk: str
+    game_time_msk: str
+    open_day_msk: str
+    open_time_msk: str
+    cost: int
+    cost_per_game: int
+    enabled: int
+    id: NotRequired[PollTemplateId]
+    subs: NotRequired[list[PlayerId]]
 
 
 class GameParticipant(TypedDict):

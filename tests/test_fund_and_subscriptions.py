@@ -21,6 +21,7 @@ from src.db2 import (
     ensure_player,
     get_fund_balance,
     get_player_balance,
+    get_poll_templates,
     get_unpaid_halls,
     record_hall_payment,
     save_poll_template,
@@ -29,7 +30,9 @@ from src.db2 import (
 )
 from src.handlers import register_handlers
 from src.services import AdminService, BotStateService, PollService
+from src.services.poll_service import calculate_subscription
 from src.types import ConstraintKind, ConstraintViolation
+from tests.poll_templates import make_poll_template
 
 # ── DB-level fund tests ─────────────────────────────────────────────────────
 
@@ -169,19 +172,30 @@ class TestHallPayments:
 class TestMonthlyCost:
     """Тесты для поля cost_per_game в poll_templates."""
 
-    def test_cost_per_game_default_1500(self, test_db: DB):
-        """cost_per_game по умолчанию равен 1500."""
-        save_poll_template(
-            test_db,
-            {
-                "name": "Test",
-                "message": "Test",
-            }
-        )
+    def test_omitted_rent_does_not_create_a_hall_payment(self, test_db: DB) -> None:
+        # Если аренда не задана, новый зал не должен попасть в список
+        # неоплаченных из-за ненулевой цены, подставленной при сохранении.
+        hall_id = save_poll_template(
+            test_db, {"name": "Среда", "message": "Игра"}
+        ).unwrap()
         row = test_db.conn.execute(
-            "SELECT cost_per_game FROM poll_templates WHERE name = 'Test'"
+            "SELECT cost_per_game FROM poll_templates WHERE id = ?", (hall_id,)
         ).fetchone()
-        assert row["cost_per_game"] == 1500
+        assert row["cost_per_game"] == 0
+        assert get_unpaid_halls(test_db, "2026-02") == Success([])
+
+    def test_omitted_rent_does_not_charge_subscribers(self, test_db: DB) -> None:
+        # Аренда необязательна на входе, но не в результате чтения. В расчёт
+        # должен прийти сохранённый ноль, и даже при наличии голоса списания нет.
+        save_poll_template(
+            test_db, {"name": "Среда", "message": "Бесплатная игра", "game_day": "wed"}
+        ).unwrap()
+        halls = get_poll_templates(test_db).unwrap()
+        assert halls[0]["cost_per_game"] == 0
+
+        result = calculate_subscription(halls, {"Среда": {1}}, target_month="2026-02")
+        assert result.paid_polls == []
+        assert result.subscriber_charges == []
 
     def test_cost_per_game_saved(self, test_db: DB):
         """cost_per_game сохраняется корректно."""
@@ -394,9 +408,15 @@ class TestHallPaymentHandler:
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
+        # Расписание со звёздочкой даёт четыре игры независимо от текущего
+        # месяца, поэтому кнопка должна показывать ровно 6000 рублей.
         mock_get_unpaid.return_value = [
-            {"id": 1, "name": "Пятница", "place": "Зал №1", "cost_per_game": 1500},
-            {"id": 2, "name": "Понедельник", "place": "Зал №2", "cost_per_game": 1000},
+            make_poll_template(
+                "Пятница", 1, place="Зал №1", cost_per_game=1500, game_day="*"
+            ),
+            make_poll_template(
+                "Понедельник", 2, place="Зал №2", cost_per_game=1000, game_day="*"
+            ),
         ]
 
         dp.workflow_data.update(
@@ -483,7 +503,9 @@ class TestHallPaymentHandler:
         dp = Dispatcher()
 
         mock_get_unpaid.return_value = [
-            {"id": 1, "name": "Пятница", "place": "Зал №1", "cost_per_game": 1500},
+            make_poll_template(
+                "Пятница", place="Зал №1", cost_per_game=1500, game_day="fri"
+            ),
         ]
 
         dp.workflow_data.update(
@@ -591,13 +613,9 @@ class TestHallPaymentHandler:
             }
         )
         mock_get_templates.return_value = [
-            {
-                "id": 1,
-                "name": "Пятница",
-                "place": "Зал №1",
-                "cost_per_game": 1500,
-                "game_day": "fri",
-            }
+            make_poll_template(
+                "Пятница", place="Зал №1", cost_per_game=1500, game_day="fri"
+            ),
         ]
         register_handlers(dp, bot)
 

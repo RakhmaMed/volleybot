@@ -22,6 +22,7 @@ from src.db import (
 from src.handlers import register_handlers
 from src.poll import PollData
 from src.services import BotStateService, PollService
+from tests.poll_templates import make_poll_template
 
 
 @pytest.mark.asyncio
@@ -173,19 +174,14 @@ class TestScheduleCommand:
         register_handlers(dp, bot)
 
         polls = [
-            {
-                "id": 1,
-                "name": "Test Poll",
-                "place": "Test Place",
-                "message": "Test Message",
-                "open_day": "mon",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "tue",
-                "game_hour_utc": 15,  # 18:30 MSK (UTC+3)
-                "game_minute_utc": 30,
-                "subs": [],
-            }
+            make_poll_template(
+                "Test Poll",
+                place="Test Place",
+                game_day="tue",
+                game_hour_utc=15,
+                game_minute_utc=30,
+                cost=0,
+            )
         ]
 
         chat = Chat(id=123, type="private")
@@ -227,14 +223,15 @@ class TestSubsCommand:
         dp = Dispatcher()
 
         mock_get_templates.return_value = [
-            {
-                "name": "Test Poll",
-                "place": "Main Hall",
-                "game_day": "mon",
-                "game_hour_utc": 18,
-                "game_minute_utc": 15,
-                "subs": [2, 1],
-            }
+            make_poll_template(
+                "Test Poll",
+                place="Main Hall",
+                game_day="mon",
+                game_hour_utc=18,
+                game_minute_utc=15,
+                cost_per_game=1500,
+                subs=(2, 1),
+            )
         ]
         mock_get_players.return_value = [
             {"id": 1, "name": "alice", "fullname": "Alice A"},
@@ -358,15 +355,15 @@ class TestSubsCommand:
         dp = Dispatcher()
 
         mock_get_templates.return_value = [
-            {
-                "name": "Disabled Poll",
-                "place": "Main Hall",
-                "game_day": "mon",
-                "game_hour_utc": 18,
-                "game_minute_utc": 15,
-                "subs": [],
-                "enabled": 0,
-            }
+            make_poll_template(
+                "Disabled Poll",
+                place="Main Hall",
+                game_day="mon",
+                game_hour_utc=18,
+                game_minute_utc=15,
+                cost_per_game=1500,
+                enabled=0,
+            )
         ]
         mock_get_players.return_value = []
 
@@ -731,12 +728,9 @@ class TestHallCommands:
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
-        template = {
-            "id": 3,
-            "name": "Friday Poll",
-            "message": "Msg",
-            "enabled": 1,
-        }
+        template = make_poll_template(
+            "Friday Poll", 3, game_day="fri", cost_per_game=1500
+        )
         mock_get_templates.return_value = [template]
         mock_save_poll_template.return_value = 3
 
@@ -787,12 +781,7 @@ class TestHallCommands:
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
 
-        template = {
-            "id": 7,
-            "name": "Test Poll",
-            "message": "Msg",
-            "enabled": 0,
-        }
+        template = make_poll_template("Test Poll", 7, cost=0, enabled=0)
         mock_get_templates.return_value = [template]
         mock_save_poll_template.return_value = 7
 
@@ -874,7 +863,7 @@ class TestHallCommands:
         dp = Dispatcher()
 
         mock_get_templates.return_value = [
-            {"id": 5, "name": "Disabled Poll", "message": "Msg", "enabled": 0}
+            make_poll_template("Disabled Poll", 5, cost=0, enabled=0)
         ]
 
         dp.workflow_data.update(
@@ -944,18 +933,15 @@ class TestHallCommands:
         dp = Dispatcher()
 
         mock_get_templates.return_value = [
-            {
-                "id": 1,
-                "name": "Friday",
-                "place": "Gym",
-                "message": "Msg",
-                "game_day": "fri",
-                "game_hour_utc": 17,
-                "game_minute_utc": 30,
-                "cost": 150,
-                "cost_per_game": 2000,
-                "enabled": 1,
-            }
+            make_poll_template(
+                "Friday",
+                place="Gym",
+                game_day="fri",
+                game_hour_utc=17,
+                game_minute_utc=30,
+                cost=150,
+                cost_per_game=2000,
+            )
         ]
 
         dp.workflow_data.update(
@@ -1193,24 +1179,21 @@ class TestHallCommands:
         dp = Dispatcher()
         chat = Chat(id=-1001234567890, type="supergroup")
 
-        mock_get_templates.return_value = [
-            {
-                "id": 3,
-                "name": "Friday",
-                "place": "Old Gym",
-                "message": "Old question?",
-                "game_day": "fri",
-                "game_hour_utc": 17,
-                "game_minute_utc": 30,
-                "open_day": "thu",
-                "open_hour_utc": 16,
-                "open_minute_utc": 0,
-                "cost": 150,
-                "cost_per_game": 2000,
-                "enabled": 1,
-                "subs": [123],
-            }
-        ]
+        template = make_poll_template(
+            "Friday",
+            3,
+            place="Old Gym",
+            game_day="fri",
+            game_hour_utc=17,
+            game_minute_utc=30,
+            open_day="thu",
+            cost=150,
+            cost_per_game=2000,
+            subs=(123,),
+        )
+        template["open_hour_utc"] = 16
+        template["message"] = "Old question?"
+        mock_get_templates.return_value = [template]
         mock_save_poll_template.return_value = 3
         dp.workflow_data.update(
             {
@@ -1278,7 +1261,11 @@ class TestHallCommands:
         assert saved_template["name"] == "Friday"
         assert saved_template["place"] == "New Gym"
         assert saved_template["cost"] == 200
+        # Пропущенные при редактировании шаги должны сохранить значения
+        # исходного шаблона, включая время в UTC и существующую подписку.
         assert saved_template["cost_per_game"] == 2000
+        assert saved_template["open_hour_utc"] == 16
+        assert saved_template["message"] == "Old question?"
         assert saved_template["enabled"] == 0
         assert saved_template["subs"] == [123]
         mock_refresh_scheduler.assert_called_once()
@@ -1302,20 +1289,15 @@ class TestHallCommands:
         register_handlers(dp, bot)
 
         polls = [
-            {
-                "id": 1,
-                "name": "Test Poll",
-                "place": "Test Place",
-                "message": "Test Message",
-                "open_day": "mon",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "tue",
-                "game_hour_utc": 15,
-                "game_minute_utc": 30,
-                "subs": [],
-                "enabled": 0,
-            }
+            make_poll_template(
+                "Test Poll",
+                place="Test Place",
+                game_day="tue",
+                game_hour_utc=15,
+                game_minute_utc=30,
+                cost=0,
+                enabled=0,
+            )
         ]
 
         chat = Chat(id=123, type="private")
@@ -1889,8 +1871,9 @@ class TestMonthlyAndStatsHandlers:
 
         poll_service.open_monthly_subscription_poll.assert_not_awaited()
 
+    @pytest.mark.parametrize("completed", [True, False], ids=["closed", "invalid-votes"])
     async def test_close_monthly_uses_open_monthly_game(
-        self, admin_user, admin_service, temp_db
+        self, admin_user, admin_service, temp_db, completed
     ):
         init_db()
         create_game(
@@ -1908,7 +1891,7 @@ class TestMonthlyAndStatsHandlers:
         bot = AsyncMock(spec=Bot)
         dp = Dispatcher()
         poll_service = PollService()
-        poll_service.close_poll = AsyncMock()
+        poll_service.close_poll = AsyncMock(return_value=completed)
         scheduler = MagicMock()
         dp.workflow_data.update(
             {
@@ -1930,7 +1913,15 @@ class TestMonthlyAndStatsHandlers:
         )
         with patch("src.handlers.refresh_scheduler") as refresh_scheduler_mock:
             await dp.feed_update(bot, Update(update_id=1, message=message))
-        poll_service.close_poll.assert_called_once_with(bot, "monthly-1")
+        poll_service.close_poll.assert_awaited_once_with(bot, "monthly-1")
+        # При отказе не сообщаем об успешном списании и не перестраиваем
+        # расписание так, будто завершили месячный расчёт.
+        reply = bot.call_args.args[0].text
+        if not completed:
+            assert "Расчёт абонемента не выполнен" in reply
+            refresh_scheduler_mock.assert_not_called()
+            return
+        assert "Расчёт абонемента выполнен" in reply
         refresh_scheduler_mock.assert_called_once_with(
             scheduler,
             bot,

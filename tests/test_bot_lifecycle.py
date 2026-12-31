@@ -5,6 +5,7 @@ import pytest
 
 from src.bot import on_shutdown, on_startup
 from src.services import BotStateService, PollService
+from tests.poll_templates import make_poll_template
 
 
 @pytest.mark.asyncio
@@ -23,13 +24,7 @@ async def test_on_startup_notifies_admin_about_invalid_polls_and_startup(temp_db
         patch("src.bot.ADMIN_USER_ID", 777),
         patch(
             "src.bot.get_poll_templates",
-            return_value=[
-                {
-                    "name": "Среда",
-                    "cost": 150,
-                    "cost_per_game": 0,
-                }
-            ],
+            return_value=[make_poll_template("Среда", cost=150, cost_per_game=0)],
         ),
     ):
         await on_startup(bot, scheduler, bot_state_service, poll_service)

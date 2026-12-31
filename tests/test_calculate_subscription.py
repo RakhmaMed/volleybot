@@ -18,7 +18,7 @@ from src.services.poll_service import (
 from src.services.poll_service import (
     calculate_subscription as _calculate_subscription,
 )
-from src.types import PollTemplate
+from tests.poll_templates import make_poll_template as _make_poll
 
 TEST_MONTH = "2026-02"
 
@@ -37,29 +37,6 @@ def calculate_subscription(
         target_month=target_month,
         fund_balance=fund_balance,
         single_game_income_stats=single_game_income_stats,
-    )
-
-
-def _make_poll(
-    name: str,
-    poll_id: int = 1,
-    cost: int = 150,
-    cost_per_game: int = 0,
-    game_day: str = "tue",
-) -> PollTemplate:
-    """Фабрика для создания PollTemplate с минимальными полями."""
-    return PollTemplate(
-        id=poll_id,
-        name=name,
-        message=f"Игра {name}",
-        open_day="mon",
-        open_hour_utc=10,
-        open_minute_utc=0,
-        game_day=game_day,
-        game_hour_utc=18,
-        game_minute_utc=0,
-        cost=cost,
-        cost_per_game=cost_per_game,
     )
 
 
@@ -146,7 +123,7 @@ class TestEmptyInputs:
 
 
 class TestZeroMonthlyCost:
-    """Залы с нулевой или отсутствующей cost_per_game."""
+    """Залы с нулевой арендой."""
 
     def test_cost_per_game_zero(self):
         """Зал с cost_per_game=0 — per_person=0, нет списаний."""
@@ -180,26 +157,6 @@ class TestDynamicMonthlyRent:
         result = calculate_subscription(polls, {"Тест": {1}}, target_month="2026-03")
         assert result.paid_polls[0].games_in_month == 4
         assert result.paid_polls[0].monthly_rent == 6000
-
-    def test_cost_per_game_missing(self):
-        """Зал без поля cost_per_game (по умолчанию 0)."""
-        poll: PollTemplate = PollTemplate(
-            id=2,
-            name="Среда",
-            message="Бесплатная игра",
-            open_day="wed",
-            open_hour_utc=10,
-            open_minute_utc=0,
-            game_day="wed",
-            game_hour_utc=18,
-            game_minute_utc=0,
-            cost=0,
-        )
-        votes = {"Среда": {1}}
-        result = calculate_subscription([poll], votes)
-
-        assert len(result.paid_polls) == 0
-        assert result.subscriber_charges == []
 
 
 # ── Ценовой диапазон ─────────────────────────────────────────────────────────

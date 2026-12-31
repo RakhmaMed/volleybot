@@ -5,7 +5,7 @@ import pytest
 from returns.iterables import Fold
 from returns.pipeline import flow
 from returns.pointfree import bind
-from returns.result import Failure, Result, Success
+from returns.result import Failure, Success
 
 from src import db
 from src.db2 import (
@@ -26,8 +26,14 @@ from src.db2 import (
     save_poll_template,
 )
 from src.db_schema import SCHEMA_VERSION, prepare_database
-from src.types import GameParticipant, PollTemplateInput
-from src.utils import to_int
+from src.types import (
+    AlreadyExists,
+    DBResult,
+    GameParticipant,
+    NotFound,
+    PollTemplate,
+    PollTemplateInput,
+)
 
 
 def _create_closed_game_with_participants(
@@ -38,7 +44,7 @@ def _create_closed_game_with_participants(
     closed_at: str,
     cost_per_game_snapshot: int,
     participants: list[GameParticipant],
-) -> Result[None, str]:
+) -> DBResult[None]:
     return flow(
         Fold.collect(
             (
@@ -127,6 +133,7 @@ class TestDBPolls:
             opened_at="2026-03-01T10:00:00+00:00",
         ).unwrap()
         game = get_open_game_by_template_id(test_db, int(template["id"])).unwrap()
+        assert game is not None
         assert game["poll_id"] == "poll-1"
         assert game["info_message_id"] == 11
 
@@ -258,6 +265,7 @@ class TestDBPolls:
         ).unwrap()
         save_monthly_vote(test_db, "monthly-1", 1, [0, 1]).unwrap()
         game = get_open_monthly_game(test_db).unwrap()
+        assert game is not None
         assert game["poll_id"] == "monthly-1"
         assert game["kind"] == "monthly_subscription"
         assert game["status"] == "open"
@@ -426,6 +434,14 @@ class TestDBPolls:
         assert monday_stats["single_game_sum"] == 450
         assert monday_stats["avg_income_per_game"] == 225
 
+        # В первом составе три игрока основы, во втором только резерв и
+        # ожидание. Вторую игру нельзя исключать из среднего по основе.
+        hall = get_poll_stats(test_db, monday["id"], "2026-03").unwrap()
+        assert hall["avg_main"] == 1.5
+        assert hall["avg_interest"] == 2.5
+        assert hall["last_game"] == "2026-03-09T10:00:00+00:00"
+        assert hall["poll_name_snapshot"] == f"Зал {monday['id']}"
+
     def test_single_game_income_stats_respects_before_month(self, test_db: DB) -> None:
         save_poll_template(
             test_db,
@@ -506,8 +522,15 @@ class TestDBPolls:
         assert templates[0]["name"] == "Test Poll"
         assert templates[0]["message"] == "Test Message"
         assert templates[0]["open_day"] == "mon"
-        assert templates[0].get("enabled", 1) == 1
-        assert "subs" in templates[0]
+        # При строковых аннотациях TypedDict не распознаёт NotRequired.
+        # Вход допускает сокращённую запись, но все ключи результата обязательны.
+        assert PollTemplateInput.__required_keys__ == {"name", "message"}
+        assert templates[0].keys() == PollTemplate.__required_keys__
+        # Цены и флаг не передавали на входе. Их значения должен вернуть
+        # сам адаптер БД, иначе тест скроет потерю поля при сборке шаблона.
+        assert templates[0]["cost"] == 0
+        assert templates[0]["cost_per_game"] == 0
+        assert templates[0]["enabled"] == 1
         assert set(templates[0]["subs"]) == {123, 456}
 
     def test_save_and_get_poll_templates_with_enabled_flag(self, test_db: DB) -> None:
@@ -515,6 +538,7 @@ class TestDBPolls:
         template: PollTemplateInput = {
             "name": "Disabled Poll",
             "message": "Disabled Message",
+            "place": None,
             "enabled": 0,
         }
         save_poll_template(test_db, template).unwrap()
@@ -522,7 +546,11 @@ class TestDBPolls:
         templates = get_poll_templates(test_db).unwrap()
         assert len(templates) == 1
         assert templates[0]["name"] == "Disabled Poll"
-        assert templates[0].get("enabled", 0) == 0
+        assert templates[0]["enabled"] == 0
+        # Место может быть NULL, а отсутствие подписок даёт пустой список.
+        # Оба ключа остаются в результате даже у выключенного зала.
+        assert templates[0]["place"] is None
+        assert templates[0]["subs"] == []
 
     def test_update_poll_template(self, test_db: DB) -> None:
         """Проверка обновления существующего шаблона опроса."""
@@ -539,14 +567,17 @@ class TestDBPolls:
             (3, "user3", "User 3"),
         )
         test_db.conn.commit()
-        template1: PollTemplateInput = {"name": "Test", "message": "Msg 1", "subs": [1]}
+        template1: PollTemplateInput = {"name": "Test", "message": "Msg 1", "subs": [1, 2]}
         template2: PollTemplateInput = {"name": "Test", "message": "Msg 2", "subs": [2, 3]}
 
-        save_poll_template(test_db, template1).unwrap()
-        save_poll_template(test_db, template2).unwrap()
+        # У первого зала две подписки: последняя вставка имеет rowid 2,
+        # а при обновлении по имени должен вернуться ID зала 1.
+        hall_id = save_poll_template(test_db, template1).unwrap()
+        assert save_poll_template(test_db, template2) == Success(hall_id)
 
         templates = get_poll_templates(test_db).unwrap()
         assert len(templates) == 1
+        assert templates[0]["id"] == hall_id
         assert templates[0]["message"] == "Msg 2"
         assert "subs" in templates[0]
         assert set(templates[0]["subs"]) == {2, 3}
@@ -560,7 +591,7 @@ class TestDBPolls:
         test_db.conn.commit()
         template_id = save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
 
-        result = add_poll_subscription(test_db, to_int(template_id), 123)
+        result = add_poll_subscription(test_db, template_id, 123)
 
         assert result == Success(None)
         template = get_poll_templates(test_db).unwrap()[0]
@@ -568,7 +599,7 @@ class TestDBPolls:
         assert template["subs"] == [123]
 
     def test_add_poll_subscription_returns_duplicate(self, test_db: DB) -> None:
-        """Повторное добавление подписчика возвращает duplicate."""
+        """В конфликте важны оба ключа: игрок может иметь подписку в другом зале."""
         test_db.conn.execute(
             "INSERT INTO players (id, name, fullname) VALUES (?, ?, ?)",
             (123, "user123", "User 123"),
@@ -578,11 +609,11 @@ class TestDBPolls:
             test_db,
             {"name": "Пятница", "message": "Игра"},
         ).unwrap()
-        assert add_poll_subscription(test_db, to_int(template_id), 123) == Success(None)
+        assert add_poll_subscription(test_db, template_id, 123) == Success(None)
 
-        result = add_poll_subscription(test_db, to_int(template_id), 123)
+        result = add_poll_subscription(test_db, template_id, 123)
 
-        assert result == Failure("duplicate")
+        assert result == Failure(AlreadyExists("poll_subscription", (template_id, 123)))
         template = get_poll_templates(test_db).unwrap()[0]
         assert "subs" in template
         assert template["subs"] == [123]
@@ -596,8 +627,8 @@ class TestDBPolls:
         test_db.conn.commit()
         template_id = save_poll_template(test_db, {"name": "Пятница", "message": "Игра"}).unwrap()
 
-        assert add_poll_subscription(test_db, 999, 123) == Failure("missing_hall")
-        assert add_poll_subscription(test_db, to_int(template_id), 999) == Failure("missing_player")
+        assert add_poll_subscription(test_db, 999, 123) == Failure(NotFound("hall", 999))
+        assert add_poll_subscription(test_db, template_id, 999) == Failure(NotFound("player", 999))
 
     def test_update_poll_template_by_id_allows_rename(self, test_db: DB) -> None:
         """Обновление по id должно переименовывать шаблон без создания дубля."""
@@ -621,11 +652,8 @@ class TestDBPolls:
         assert len(templates) == 1
         assert templates[0]["name"] == "New"
         assert templates[0]["message"] == "Msg 2"
-        assert "cost" in templates[0]
         assert templates[0]["cost"] == 200
-        assert "cost_per_game" in templates[0]
         assert templates[0]["cost_per_game"] == 2500
-        assert "enabled" in templates[0]
         assert templates[0]["enabled"] == 0
 
     def test_update_poll_template_by_id_does_not_insert_missing_id(self, test_db: DB) -> None:
@@ -636,7 +664,7 @@ class TestDBPolls:
             match_by="id",
         )
 
-        assert result == Failure("❌ Ошибка при обновлении шаблона опроса")
+        assert result == Failure(NotFound("hall", 999))
         assert get_poll_templates(test_db).unwrap() == []
 
     def test_update_poll_template_by_id_rejects_duplicate_name(self, test_db: DB) -> None:
@@ -651,7 +679,7 @@ class TestDBPolls:
         )
 
         templates = get_poll_templates(test_db).unwrap()
-        assert result == Failure("Имя должно быть уникальным")
+        assert result == Failure(AlreadyExists("hall", "First"))
         assert len(templates) == 2
         assert {template["name"] for template in templates} == {"First", "Second"}
         assert first_id != second_id

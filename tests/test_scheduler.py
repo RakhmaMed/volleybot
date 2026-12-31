@@ -16,6 +16,8 @@ from src.scheduler import (
     setup_scheduler,
 )
 from src.services import BotStateService, PollService
+from src.types import PollTemplate
+from tests.poll_templates import make_poll_template
 
 
 class FixedDatetime(datetime):
@@ -28,34 +30,24 @@ class FixedDatetime(datetime):
         return cls.fixed_now_utc.astimezone(tz)
 
 
-def _paid_monthly_poll_templates() -> list[dict]:
+def _paid_monthly_poll_templates() -> list[PollTemplate]:
     return [
-        {
-            "id": 1,
-            "name": "Понедельник",
-            "message": "Играем в понедельник?",
-            "open_day": "sun",
-            "open_hour_utc": 10,
-            "open_minute_utc": 0,
-            "game_day": "mon",
-            "game_hour_utc": 16,
-            "game_minute_utc": 0,
-            "cost": 150,
-            "enabled": 1,
-        },
-        {
-            "id": 2,
-            "name": "Пятница",
-            "message": "Играем в пятницу?",
-            "open_day": "thu",
-            "open_hour_utc": 10,
-            "open_minute_utc": 0,
-            "game_day": "fri",
-            "game_hour_utc": 16,
-            "game_minute_utc": 0,
-            "cost": 150,
-            "enabled": 1,
-        },
+        make_poll_template(
+            "Понедельник",
+            1,
+            open_day="sun",
+            game_day="mon",
+            game_hour_utc=16,
+            cost_per_game=1500,
+        ),
+        make_poll_template(
+            "Пятница",
+            2,
+            open_day="thu",
+            game_day="fri",
+            game_hour_utc=16,
+            cost_per_game=1500,
+        ),
     ]
 
 
@@ -294,21 +286,7 @@ class TestSetupScheduler:
         bot_state_service = BotStateService(default_chat_id=-1001234567890)
         poll_service = PollService()
 
-        # Мокаем данные из БД
-        test_polls = [
-            {
-                "name": "test_poll",
-                "message": "Test message",
-                "open_day": "mon",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "tue",
-                "game_hour_utc": 10,
-                "game_minute_utc": 0,
-                "subs": [],
-                "enabled": 1,
-            }
-        ]
+        test_polls = [make_poll_template("test_poll", 7, game_hour_utc=10, cost=0)]
 
         with patch("src.scheduler.get_poll_templates", return_value=test_polls):
             setup_scheduler(scheduler, bot, bot_state_service, poll_service)
@@ -316,6 +294,9 @@ class TestSetupScheduler:
             # Открытие, закрытие, очистка бэкапов и monthly reconciliation.
             jobs = scheduler.get_jobs()
             assert len(jobs) == 4
+            # ID зала не совпадает с позицией в списке. Обе задачи должны
+            # ссылаться на реальный ID, иначе обновление затронет другой зал.
+            assert {"poll_open_7", "poll_close_7"} <= {job.id for job in jobs}
             assert "Абонемент (сверка расписания)" in {job.name for job in jobs}
 
     def test_setup_scheduler_skips_disabled_templates(self, temp_db):
@@ -327,28 +308,20 @@ class TestSetupScheduler:
         poll_service = PollService()
 
         test_polls = [
-            {
-                "name": "enabled_poll",
-                "message": "Enabled",
-                "open_day": "mon",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "mon",
-                "game_hour_utc": 12,
-                "game_minute_utc": 0,
-                "enabled": 1,
-            },
-            {
-                "name": "disabled_poll",
-                "message": "Disabled",
-                "open_day": "tue",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "tue",
-                "game_hour_utc": 12,
-                "game_minute_utc": 0,
-                "enabled": 0,
-            },
+            make_poll_template(
+                "enabled_poll", 1, game_day="mon", game_hour_utc=12, cost=0
+            ),
+            # Единственный зал с платным входом выключен. Он не должен
+            # запустить ни регулярные задачи, ни месячное голосование.
+            make_poll_template(
+                "disabled_poll",
+                2,
+                open_day="tue",
+                game_day="tue",
+                game_hour_utc=12,
+                enabled=0,
+                cost_per_game=1500,
+            ),
         ]
 
         with patch("src.scheduler.get_poll_templates", return_value=test_polls):
@@ -566,41 +539,28 @@ class TestSetupScheduler:
 
         test_polls = [
             # 1. Обычное время: 18:00 -> 17:30
-            {
-                "name": "normal",
-                "message": "msg",
-                "open_day": "wed",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "wed",
-                "game_hour_utc": 18,
-                "game_minute_utc": 0,
-                "enabled": 1,
-            },
+            make_poll_template(
+                "normal", 1, open_day="wed", game_day="wed", game_hour_utc=18, cost=0
+            ),
             # 2. Переход через полночь: 00:15 -> 23:45 (предыдущий день)
-            {
-                "name": "midnight_crossover",
-                "message": "msg",
-                "open_day": "mon",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "tue",
-                "game_hour_utc": 0,
-                "game_minute_utc": 15,
-                "enabled": 1,
-            },
+            make_poll_template(
+                "midnight_crossover",
+                2,
+                game_day="tue",
+                game_hour_utc=0,
+                game_minute_utc=15,
+                cost=0,
+            ),
             # 3. Переход через начало недели: Mon 00:20 -> Sun 23:50
-            {
-                "name": "week_crossover",
-                "message": "msg",
-                "open_day": "sat",
-                "open_hour_utc": 10,
-                "open_minute_utc": 0,
-                "game_day": "mon",
-                "game_hour_utc": 0,
-                "game_minute_utc": 20,
-                "enabled": 1,
-            },
+            make_poll_template(
+                "week_crossover",
+                3,
+                open_day="sat",
+                game_day="mon",
+                game_hour_utc=0,
+                game_minute_utc=20,
+                cost=0,
+            ),
         ]
 
         with patch("src.scheduler.get_poll_templates", return_value=test_polls):
@@ -660,7 +620,7 @@ class TestRefreshScheduler:
 
         # Ни одного платного опроса — monthly не должен быть запланирован
         mock_get_templates.return_value = [
-            {"id": 1, "name": "Test", "cost": 0, "enabled": 1},
+            make_poll_template("Test", cost=0),
         ]
         scheduler.start()
 

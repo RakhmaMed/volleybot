@@ -36,6 +36,7 @@ from src.poll import (
 from src.services import PollService
 from src.services.poll_service import calculate_subscription
 from src.types import PollCreationSpec
+from tests.poll_templates import make_poll_template
 
 
 def _build_roster(
@@ -416,27 +417,20 @@ class TestPollService:
             patch(
                 "src.services.poll_service.get_poll_templates",
                 return_value=[
-                    {
-                        "name": "Понедельник",
-                        "game_hour_utc": 15,
-                        "game_minute_utc": 30,
-                        "cost": 100,
-                        "enabled": 1,
-                    },
-                    {
-                        "name": "Выключенный",
-                        "game_hour_utc": 16,
-                        "game_minute_utc": 0,
-                        "cost": 100,
-                        "enabled": 0,
-                    },
-                    {
-                        "name": "Бесплатный",
-                        "game_hour_utc": 17,
-                        "game_minute_utc": 0,
-                        "cost": 0,
-                        "enabled": 1,
-                    },
+                    make_poll_template(
+                        "Понедельник",
+                        1,
+                        game_day="mon",
+                        game_hour_utc=15,
+                        game_minute_utc=30,
+                        cost=100,
+                        cost_per_game=1500,
+                    ),
+                    make_poll_template(
+                        "Выключенный", 2, cost=100, cost_per_game=1500, enabled=0
+                    ),
+                    # Аренда сама по себе не делает вход платным для игроков.
+                    make_poll_template("Бесплатный", 3, cost=0, cost_per_game=1500),
                 ],
             ),
             patch(
@@ -459,18 +453,21 @@ class TestPollService:
         """Явный месяц не должен пересчитываться относительно текущей даты."""
         service = PollService()
 
-        with patch(
-            "src.services.poll_service.get_poll_templates",
-            return_value=[
-                {
-                    "name": "Пятница",
-                    "game_hour_utc": 16,
-                    "game_minute_utc": 0,
-                    "cost": 100,
-                    "enabled": 1,
-                }
-            ],
-        ), patch("src.services.poll_service.get_next_month_str") as get_next_month:
+        with (
+            patch(
+                "src.services.poll_service.get_poll_templates",
+                return_value=[
+                    make_poll_template(
+                        "Пятница",
+                        game_day="fri",
+                        game_hour_utc=16,
+                        cost=100,
+                        cost_per_game=1500,
+                    )
+                ],
+            ),
+            patch("src.services.poll_service.get_next_month_str") as get_next_month,
+        ):
             spec = service.build_monthly_subscription_poll_spec("2026-09")
 
         assert spec is not None
@@ -491,15 +488,7 @@ class TestPollService:
 
         with patch(
             "src.services.poll_service.get_poll_templates",
-            return_value=[
-                {
-                    "name": "Бесплатный",
-                    "game_hour_utc": 17,
-                    "game_minute_utc": 0,
-                    "cost": 0,
-                    "enabled": 1,
-                }
-            ],
+            return_value=[make_poll_template("Бесплатный", game_hour_utc=17, cost=0)],
         ):
             assert service.build_monthly_subscription_poll_spec() is None
 
@@ -532,10 +521,14 @@ async def test_close_monthly_subscription_uses_fixed_target_month(temp_db):
         patch(
             "src.services.poll_service.get_poll_templates",
             return_value=[
-                {"id": 1, "name": "Пятница", "cost": 150, "cost_per_game": 1500},
-                {"id": 2, "name": "Понедельник", "cost": 150, "enabled": 0},
-                {"id": 3, "name": "Среда", "cost": 150, "enabled": 0},
-                {"id": 4, "name": "Вторник", "cost": 150, "enabled": 1},
+                make_poll_template("Пятница", 1, game_day="fri", cost_per_game=1500),
+                make_poll_template(
+                    "Понедельник", 2, game_day="mon", enabled=0, cost_per_game=1500
+                ),
+                make_poll_template(
+                    "Среда", 3, game_day="wed", enabled=0, cost_per_game=1500
+                ),
+                make_poll_template("Вторник", 4, game_day="tue", cost_per_game=1500),
             ],
         ),
         patch("src.services.poll_service.save_poll_template") as save_template,
@@ -1875,8 +1868,8 @@ def test_format_hall_summary_adds_three_hall_combo_price():
     """Сводка абонемента должна показывать тариф для 3 залов."""
     service = PollService()
     result = calculate_subscription(
-        [{"id": i, "name": str(i), "cost_per_game": 1500} for i in range(3)],
-        {str(i): {101} for i in range(3)},
+        [make_poll_template(str(i), i, cost_per_game=1500) for i in range(1, 4)],
+        {str(i): {101} for i in range(1, 4)},
         target_month="2026-02",
     )
 

@@ -70,16 +70,17 @@ from .db import (
 from .scheduler import refresh_scheduler
 from .services import AdminService, BotStateService, PollService
 from .services.game_cancellation import CancellationPlan, plan_cancellation
-from .types import PollTemplate
+from .types import CompletedHallForm, PollTemplate, PollTemplateInput
 from .utils import (
+    HALL_DAYS,
     call_with_network_retry,
     escape_html,
     format_player_link,
     monthly_game_schedule,
     normalize_telegram_username,
+    previous_hall_day,
     rate_limit_check,
     retry_async,
-    to_int,
     validate_balance_callback_data,
     validate_hall_pay_callback_data,
     validate_player_select_callback_data,
@@ -183,13 +184,11 @@ def _format_player_subscription_labels(
 
     labels: list[str] = []
     for template in poll_templates:
-        subs = template.get("subs") or []
-        if player_id not in subs:
+        if player_id not in template["subs"]:
             continue
 
-        poll_name = str(template.get("name") or "Без названия")
-        place = str(template.get("place") or "").strip()
-        label = poll_name
+        label = template["name"]
+        place = (template["place"] or "").strip()
         if place:
             label += f" ({place})"
         labels.append(label)
@@ -238,7 +237,7 @@ def _format_player_choice_label(p: dict) -> str:
 
 def _is_poll_enabled(template: PollTemplate) -> bool:
     """Возвращает признак активности шаблона опроса."""
-    return int(template.get("enabled", 1) or 0) == 1
+    return template["enabled"] == 1
 
 
 def _format_poll_status(template: PollTemplate) -> str:
@@ -248,8 +247,8 @@ def _format_poll_status(template: PollTemplate) -> str:
 
 def _format_poll_reference_line(template: PollTemplate) -> str:
     """Форматирует строку шаблона для подсказок в командах управления."""
-    template_id = template.get("id", "?")
-    poll_name = escape_html(str(template.get("name") or "Без названия"))
+    template_id = template["id"]
+    poll_name = escape_html(template["name"])
     return f"{template_id} — {poll_name} — {_format_poll_status(template)}"
 
 
@@ -261,18 +260,13 @@ def _find_poll_template(
 
     if identifier.isdigit():
         poll_id = int(identifier)
-        return (
-            next(
-                (p for p in poll_templates if int(p.get("id", 0) or 0) == poll_id), None
-            ),
-            [],
-        )
+        return next((p for p in poll_templates if p["id"] == poll_id), None), []
 
     normalized_identifier = identifier.strip().casefold()
     exact_matches = [
         p
         for p in poll_templates
-        if str(p.get("name", "")).strip().casefold() == normalized_identifier
+        if p["name"].strip().casefold() == normalized_identifier
     ]
     if len(exact_matches) == 1:
         return exact_matches[0], []
@@ -280,7 +274,7 @@ def _find_poll_template(
     partial_matches = [
         p
         for p in poll_templates
-        if normalized_identifier in str(p.get("name", "")).strip().casefold()
+        if normalized_identifier in p["name"].strip().casefold()
     ]
     if len(partial_matches) == 1:
         return partial_matches[0], []
@@ -304,7 +298,6 @@ class HallWizard(StatesGroup):
     confirm = State()
 
 
-HALL_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 HALL_DAY_LABELS = {
     "mon": "Пн",
     "tue": "Вт",
@@ -357,11 +350,6 @@ HALL_WIZARD_STEPS: list[tuple[str, State]] = [
     ("message", HallWizard.message),
     ("enabled", HallWizard.enabled),
 ]
-
-
-def _previous_hall_day(day: str) -> str:
-    """Возвращает предыдущий день недели."""
-    return HALL_DAYS[(HALL_DAYS.index(day) - 1) % len(HALL_DAYS)]
 
 
 def _parse_hall_day(value: str) -> str | None:
@@ -423,14 +411,10 @@ def _prepare_hall_template_for_wizard(template: PollTemplate) -> dict[str, objec
     """Добавляет в шаблон удобные для UI МСК-поля."""
     prepared = dict(template)
     game_day, game_time = _utc_to_msk_day_time(
-        str(template.get("game_day", "mon") or "mon"),
-        int(template.get("game_hour_utc", 0) or 0),
-        int(template.get("game_minute_utc", 0) or 0),
+        template["game_day"], template["game_hour_utc"], template["game_minute_utc"]
     )
     open_day, open_time = _utc_to_msk_day_time(
-        str(template.get("open_day", "mon") or "mon"),
-        int(template.get("open_hour_utc", 0) or 0),
-        int(template.get("open_minute_utc", 0) or 0),
+        template["open_day"], template["open_hour_utc"], template["open_minute_utc"]
     )
     prepared["game_day_msk"] = game_day
     prepared["game_time_msk"] = game_time
@@ -439,60 +423,58 @@ def _prepare_hall_template_for_wizard(template: PollTemplate) -> dict[str, objec
     return prepared
 
 
-def _build_hall_template_for_save(template: dict[str, object]) -> dict[str, object]:
+def _build_hall_template_for_save(template: CompletedHallForm) -> PollTemplateInput:
     """Готовит шаблон мастера к сохранению в БД."""
     game_day, game_hour, game_minute = _msk_to_utc_day_time(
-        str(template["game_day_msk"]), str(template["game_time_msk"])
+        template["game_day_msk"], template["game_time_msk"]
     )
     open_day, open_hour, open_minute = _msk_to_utc_day_time(
-        str(template["open_day_msk"]), str(template["open_time_msk"])
+        template["open_day_msk"], template["open_time_msk"]
     )
-    result = {
-        "name": str(template["name"]).strip(),
-        "place": str(template.get("place") or "").strip(),
-        "message": str(template["message"]).strip(),
+    result: PollTemplateInput = {
+        "name": template["name"].strip(),
+        "place": template["place"],
+        "message": template["message"].strip(),
         "game_day": game_day,
         "game_hour_utc": game_hour,
         "game_minute_utc": game_minute,
         "open_day": open_day,
         "open_hour_utc": open_hour,
         "open_minute_utc": open_minute,
-        "cost": to_int(template.get("cost", 0) or 0),
-        "cost_per_game": to_int(template.get("cost_per_game", 0) or 0),
-        "enabled": to_int(template.get("enabled", 1) or 0),
+        "cost": template["cost"],
+        "cost_per_game": template["cost_per_game"],
+        "enabled": template["enabled"],
     }
     if "id" in template:
-        result["id"] = to_int(template["id"])
+        result["id"] = template["id"]
     if "subs" in template:
         result["subs"] = template["subs"]
     return result
 
 
-def _format_hall_time_summary(template: PollTemplate | dict[str, object]) -> str:
+def _format_hall_time_summary(template: PollTemplate) -> str:
     """Форматирует время игры для списков залов."""
     day, time_text = _utc_to_msk_day_time(
-        str(template.get("game_day", "mon") or "mon"),
-        to_int(template.get("game_hour_utc", 0) or 0),
-        to_int(template.get("game_minute_utc", 0) or 0),
+        template["game_day"], template["game_hour_utc"], template["game_minute_utc"]
     )
-    return f"{HALL_DAY_LABELS.get(day, day)} {time_text} МСК"
+    return f"{HALL_DAY_LABELS[day]} {time_text} МСК"
 
 
-def _format_hall_wizard_summary(template: dict[str, object]) -> str:
+def _format_hall_wizard_summary(template: CompletedHallForm) -> str:
     """Форматирует сводку перед сохранением зала."""
-    enabled = "включён" if to_int(template.get("enabled", 1) or 0) == 1 else "выключен"
-    place = str(template.get("place") or "не указано")
+    enabled = "включён" if template["enabled"] == 1 else "выключен"
+    place = template["place"] or "не указано"
     return (
         "🏟 <b>Проверьте зал</b>\n\n"
-        f"Название: <b>{escape_html(str(template.get('name') or ''))}</b>\n"
+        f"Название: <b>{escape_html(template['name'])}</b>\n"
         f"Место: {escape_html(place)}\n"
-        f"Игра: {HALL_DAY_LABELS.get(str(template.get('game_day_msk')), str(template.get('game_day_msk')))} "
-        f"{escape_html(str(template.get('game_time_msk')))} МСК\n"
-        f"Опрос: {HALL_DAY_LABELS.get(str(template.get('open_day_msk')), str(template.get('open_day_msk')))} "
-        f"{escape_html(str(template.get('open_time_msk')))} МСК\n"
-        f"Разовая игра: <b>{to_int(template.get('cost', 0) or 0)} ₽</b>\n"
-        f"Аренда за игру: <b>{to_int(template.get('cost_per_game', 0) or 0)} ₽</b>\n"
-        f"Текст опроса: {escape_html(str(template.get('message') or ''))}\n"
+        f"Игра: {HALL_DAY_LABELS[template['game_day_msk']]} "
+        f"{escape_html(template['game_time_msk'])} МСК\n"
+        f"Опрос: {HALL_DAY_LABELS[template['open_day_msk']]} "
+        f"{escape_html(template['open_time_msk'])} МСК\n"
+        f"Разовая игра: <b>{template['cost']} ₽</b>\n"
+        f"Аренда за игру: <b>{template['cost_per_game']} ₽</b>\n"
+        f"Текст опроса: {escape_html(template['message'])}\n"
         f"Статус: {enabled}"
     )
 
@@ -858,13 +840,13 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         schedule_text = "📅 <b>Расписание игр</b> (время МСК)\n\n"
 
         for poll in poll_templates:
-            game_day = days_ru.get(str(poll["game_day"]), str(poll["game_day"]))
+            game_day = days_ru[poll["game_day"]]
 
             # Конвертация в МСК (UTC+3)
-            msk_hour = (int(poll["game_hour_utc"]) + 3) % 24
-            msk_minute = int(poll["game_minute_utc"])
+            msk_hour = (poll["game_hour_utc"] + 3) % 24
+            msk_minute = poll["game_minute_utc"]
 
-            place = str(poll.get("place") or "")
+            place = poll["place"]
             place_info = f" ({place})" if place else ""
             status_info = "" if _is_poll_enabled(poll) else " ⏸️ выключен"
 
@@ -1019,12 +1001,9 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
     def _format_hall_label(template: PollTemplate) -> str:
         """Форматирует название зала с местом для ответа."""
-        poll_name = str(template.get("name") or "Без названия")
-        place = str(template.get("place") or "")
-        label = poll_name
-        if place:
-            label += f" ({place})"
-        return label
+        name = template["name"]
+        place = template["place"]
+        return f"{name} ({place})" if place else name
 
     def _add_subscription_result_text(
         poll_template_id: int, target_user_id: int
@@ -1040,8 +1019,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         hall_label = escape_html(_format_hall_label(hall))
         player_link = format_player_link(player, target_user_id)
-        existing_subs = hall.get("subs") or []
-        if target_user_id in existing_subs:
+        if target_user_id in hall["subs"]:
             return (
                 f"ℹ️ У игрока {player_link} уже есть абонемент на зал "
                 f"<b>{hall_label}</b>."
@@ -1230,53 +1208,34 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             "*": "Ежедневно",
         }
 
-        def pick_day(template: PollTemplate) -> str:
-            game_day = str(template.get("game_day") or "*").lower()
-            if game_day and game_day != "*":
-                return game_day
-            open_day = str(template.get("open_day") or "*").lower()
-            return open_day or "*"
-
         day_to_polls: dict[str, list[PollTemplate]] = {}
         for template in poll_templates:
-            day_key = pick_day(template)
+            game_day = template["game_day"]
+            day_key = template["open_day"] if game_day == "*" else game_day
             day_to_polls.setdefault(day_key, []).append(template)
 
-        days_order = ["mon", "tue", "wed", "thu", "fri", "sat", "sun", "*"]
-        ordered_days = [d for d in days_order if d in day_to_polls]
-        ordered_days += sorted(d for d in day_to_polls if d not in days_order)
+        ordered_days = sorted(day_to_polls, key=(*HALL_DAYS, "*").index)
 
         lines = ["📅 <b>Абонементы по дням</b>"]
 
         for day_key in ordered_days:
-            day_name = days_ru.get(day_key, day_key)
+            day_name = days_ru[day_key]
             lines.append(f"\n<b>{escape_html(day_name)}</b>")
 
-            for template in day_to_polls.get(day_key, []):
-                poll_name = str(template.get("name") or "Без названия")
-                place = str(template.get("place") or "")
-                hour = template.get("game_hour_utc")
-                minute = template.get("game_minute_utc")
-
-                time_text = ""
-                if isinstance(hour, int) and isinstance(minute, int):
-                    msk_hour = (hour + 3) % 24
-                    time_text = f"{msk_hour:02d}:{minute:02d} МСК"
-
-                label = escape_html(poll_name)
-                if time_text:
-                    label = f"{label} ({time_text})"
+            for template in day_to_polls[day_key]:
+                poll_name = escape_html(template["name"])
+                place = template["place"]
+                msk_hour = (template["game_hour_utc"] + 3) % 24
+                minute = template["game_minute_utc"]
+                label = f"{poll_name} ({msk_hour:02d}:{minute:02d} МСК)"
                 if place:
                     label = f"{label} — {escape_html(place)}"
                 if not _is_poll_enabled(template):
                     label = f"{label} — ⏸️ выключен"
 
-                subs = template.get("subs") or []
                 subs_links: list[str] = []
                 subs_entries = []
-                for user_id in subs:
-                    if not isinstance(user_id, int):
-                        continue
+                for user_id in template["subs"]:
                     player = players_by_id.get(user_id)
                     sort_key = (
                         (player or {}).get("fullname")
@@ -1387,11 +1346,11 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     action_name="reply to /stats poll not found",
                 )
                 return
-            stats = get_poll_stats(int(template["id"]), month)
+            stats = get_poll_stats(template["id"], month)
             period = month or "всё время"
             text = (
                 f"🏐 <b>Статистика зала</b>\n\n"
-                f"Зал: <b>{escape_html(str(template.get('name') or ''))}</b>\n"
+                f"Зал: <b>{escape_html(template['name'])}</b>\n"
                 f"Период: <b>{escape_html(period)}</b>\n"
                 f"Игры: <b>{stats['games_count']}</b>\n"
                 f"Уникальных игроков: <b>{stats['unique_players']}</b>\n"
@@ -1485,20 +1444,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     def _get_hall_by_id(poll_template_id: int) -> PollTemplate | None:
         """Возвращает шаблон зала по ID."""
         return next(
-            (
-                template
-                for template in get_poll_templates()
-                if int(template.get("id", 0) or 0) == poll_template_id
-            ),
-            None,
+            (p for p in get_poll_templates() if p["id"] == poll_template_id), None
         )
 
     def _hall_name_conflicts(name: str, current_id: int | None = None) -> bool:
         """Проверяет конфликт имени с другим залом."""
         normalized = name.strip()
         return any(
-            str(template.get("name", "")).strip() == normalized
-            and int(template.get("id", 0) or 0) != current_id
+            template["name"].strip() == normalized and template["id"] != current_id
             for template in get_poll_templates()
         )
 
@@ -1523,14 +1476,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
 
         lines = ["🏟 <b>Залы</b>\n"]
         for template in poll_templates:
-            template_id = int(template.get("id", 0) or 0)
-            name = escape_html(str(template.get("name") or "Без названия"))
-            place = str(template.get("place") or "")
+            template_id = template["id"]
+            name = escape_html(template["name"])
+            place = template["place"]
             place_text = f" ({escape_html(place)})" if place else ""
             status = _format_poll_status(template)
             time_text = _format_hall_time_summary(template)
-            cost = int(template.get("cost", 0) or 0)
-            rent = int(template.get("cost_per_game", 0) or 0)
+            cost = template["cost"]
+            rent = template["cost_per_game"]
             lines.append(
                 f"{template_id}. <b>{name}</b>{place_text} — {time_text} — "
                 f"{cost} ₽ / аренда {rent} ₽ — {status}"
@@ -1561,7 +1514,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             if field == "open_day_msk":
                 game_day = str(template.get("game_day_msk") or "")
                 if game_day in HALL_DAYS:
-                    default_day = HALL_DAY_LABELS[_previous_hall_day(game_day)]
+                    default_day = HALL_DAY_LABELS[previous_hall_day(game_day)]
                 else:
                     default_day = "предыдущий день от дня игры"
                 default_text = f"\nПо умолчанию: <b>{escape_html(default_day)}</b>."
@@ -1610,7 +1563,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
     async def _show_hall_confirm(message: Message, state: FSMContext) -> None:
         """Показывает финальную сводку мастера."""
         data = await state.get_data()
-        template = dict(data.get("template", {}))
+        template: CompletedHallForm = data["template"]
         await state.set_state(HallWizard.confirm)
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1686,14 +1639,14 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        poll_name = str(template.get("name") or "Без названия")
+        poll_name = template["name"]
         current_enabled = _is_poll_enabled(template)
         desired_status = "активен" if enabled else "⏸️ выключен"
 
         if current_enabled == enabled:
             await safe_reply(
                 message,
-                f"ℹ️ Опрос <b>{escape_html(poll_name)}</b> (ID: {template.get('id')}) уже {desired_status}.",
+                f"ℹ️ Опрос <b>{escape_html(poll_name)}</b> (ID: {poll_template_id}) уже {desired_status}.",
                 parse_mode="HTML",
                 action_name="reply to poll toggle unchanged",
             )
@@ -1713,7 +1666,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         await _refresh_hall_scheduler()
 
         result_lines = [
-            f"✅ Опрос <b>{escape_html(poll_name)}</b> (ID: {template.get('id')}) теперь {desired_status}.",
+            f"✅ Опрос <b>{escape_html(poll_name)}</b> (ID: {poll_template_id}) теперь {desired_status}.",
         ]
         if not enabled:
             result_lines.append(
@@ -1990,7 +1943,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                     game_day = str(template.get("game_day_msk") or "")
                     if game_day not in HALL_DAYS:
                         fail("❌ Сначала нужен корректный день игры.")
-                    template[field] = _previous_hall_day(game_day)
+                    template[field] = previous_hall_day(game_day)
                 else:
                     parsed_day = _parse_hall_day(raw_value)
                     if parsed_day is None:
@@ -2107,10 +2060,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         mode = str(data.get("mode", "add"))
-        template = dict(data.get("template", {}))
-        save_template = _build_hall_template_for_save(template)
-        current_id = to_int(save_template["id"]) if "id" in save_template else None
-        if _hall_name_conflicts(str(save_template["name"]), current_id):
+        save_template = _build_hall_template_for_save(data["template"])
+        if _hall_name_conflicts(save_template["name"], save_template.get("id")):
             await state.set_state(HallWizard.name)
             await state.update_data(step_index=0)
             await safe_edit_message_text(
@@ -2146,7 +2097,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         action_text = "обновлён" if mode == "edit" else "добавлен"
         await safe_edit_message_text(
             callback_query.message,
-            f"✅ Зал <b>{escape_html(str(save_template['name']))}</b> {action_text}. ID: {saved_id}",
+            f"✅ Зал <b>{escape_html(save_template['name'])}</b> {action_text}. ID: {saved_id}",
             parse_mode="HTML",
             action_name="edit hall wizard success",
         )
@@ -2275,7 +2226,13 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             )
             return
 
-        await poll_service.close_poll(bot, str(monthly_game["poll_id"]))
+        if not await poll_service.close_poll(bot, monthly_game["poll_id"]):
+            await safe_reply(
+                message,
+                "❌ Расчёт абонемента не выполнен. Проверьте сохранённые голоса и журнал бота.",
+                action_name="reply to /close_monthly failed",
+            )
+            return
         scheduler: AsyncIOScheduler = dp.workflow_data["scheduler"]
         bot_state_service: BotStateService = dp.workflow_data["bot_state_service"]
         refresh_scheduler(scheduler, bot, bot_state_service, poll_service)
@@ -2557,17 +2514,13 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         keyboard = []
         lines = [f"🏦 <b>Неоплаченные залы за {current_month}:</b>\n"]
         for hall in unpaid:
-            poll_template_id = int(hall["id"])
-            hall_name = str(hall.get("name", ""))
-            cost_per_game = int(hall.get("cost_per_game", 0) or 0)
+            poll_template_id = hall["id"]
+            cost_per_game = hall["cost_per_game"]
             games_in_month, _ = monthly_game_schedule(hall, current_month, skips)
             if not games_in_month:
                 continue
             monthly_rent = cost_per_game * games_in_month
-            place = str(hall.get("place", ""))
-            label = f"{hall_name}"
-            if place:
-                label += f" ({place})"
+            label = _format_hall_label(hall)
             label += f" — {cost_per_game}×{games_in_month} = {monthly_rent} ₽"
             lines.append(f"• {escape_html(label)}")
             callback_data = f"hall_pay:{poll_template_id}:{current_month}"
@@ -3587,9 +3540,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
         poll_template_id, month = result
 
         # Получаем стоимость зала
-        poll_templates = get_poll_templates()
-        hall = next((p for p in poll_templates if p["id"] == poll_template_id), None)
-        if not hall:
+        hall = _get_hall_by_id(poll_template_id)
+        if hall is None:
             await safe_answer_callback(
                 callback_query,
                 text="❌ Зал не найден.",
@@ -3597,9 +3549,8 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
                 action_name="answer hall_pay hall missing",
             )
             return
-        poll_name = str(hall["name"])
-
-        cost_per_game = int(hall.get("cost_per_game", 0) or 0)
+        poll_name = hall["name"]
+        cost_per_game = hall["cost_per_game"]
         games_in_month, _ = monthly_game_schedule(hall, month, get_game_skips())
         monthly_rent = cost_per_game * games_in_month
         if monthly_rent <= 0:
@@ -3635,10 +3586,7 @@ def register_handlers(dp: Dispatcher, bot: Bot) -> None:
             return
 
         fund = get_fund_balance()
-        place = str(hall.get("place", ""))
-        hall_label = poll_name
-        if place:
-            hall_label += f" ({place})"
+        hall_label = _format_hall_label(hall)
 
         result_text = (
             f"✅ <b>Зал оплачен</b>\n\n"

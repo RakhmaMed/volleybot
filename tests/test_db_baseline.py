@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from src import db, poll
+from src import db, db2, poll
 from src.db_schema import prepare_database
 from src.services import PollService
 from src.services.game_cancellation import plan_cancellation
-from src.types import GameRefund
+from src.types import GamePollStatsSummary, GameRefund
 
 
 @pytest.fixture
@@ -34,7 +34,9 @@ def history() -> list[tuple[int, int, str, int | None]]:
         ).fetchall()
 
 
-def test_reopen_preserves_money_and_game_history(baseline_version: int) -> None:
+def test_reopen_preserves_money_and_game_history(
+    baseline_version: int, test_db: db2.DB
+) -> None:
     """Второй запуск не пересоздаёт данные и не считает возврат пополнением."""
     db.init_db()
     db.init_db()
@@ -56,7 +58,7 @@ def test_reopen_preserves_money_and_game_history(baseline_version: int) -> None:
         (14, 1001, -150, None, None),
         (15, 1002, -150, None, None),
     ]
-    assert db.get_stats_summary() == {
+    expected: GamePollStatsSummary = {
         "fund_balance": 2500,
         "topups_sum": 850,
         "hall_payments_sum": 6000,
@@ -69,6 +71,11 @@ def test_reopen_preserves_money_and_game_history(baseline_version: int) -> None:
         "single_game_charges": 2,
         "single_game_sum": 300,
     }
+    assert db.get_stats_summary() == expected
+    assert db2.get_stats_summary(test_db).unwrap() == expected
+    # Пополнение было в декабре. Январский возврат в v10 положительный,
+    # но не меняет кассу ни в общем отчёте, ни при фильтрации по месяцу.
+    assert db2.get_stats_summary(test_db, "2025-01").unwrap()["topups_sum"] == 0
 
     # Одних итоговых сумм недостаточно: резерв оплатил игру, а гость
     # в ожидании не должен стать участником или получить долг.
@@ -86,6 +93,8 @@ def test_reopen_preserves_money_and_game_history(baseline_version: int) -> None:
     ]
     assert db.count_player_regular_participations(1002) == 1
     assert db.count_player_regular_participations(1004) == 0
+    assert db2.count_player_regular_participations(test_db, 1002).unwrap() == 1
+    assert db2.count_player_regular_participations(test_db, 1004).unwrap() == 0
 
 
 def test_restore_open_polls_and_roster(monkeypatch: pytest.MonkeyPatch) -> None:

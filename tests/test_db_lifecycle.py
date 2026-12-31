@@ -55,7 +55,7 @@ def test_create_is_explicit_and_never_overwrites(tmp_path: Path) -> None:
     create_database(path)
     validate_database(path)
     with closing(db2.DB(str(path))) as database:
-        assert database.conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert database.conn.execute("PRAGMA user_version").fetchone()[0] == 12
         assert database.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert db2.get_fund_balance(database) == Success(0)
         assert db2.update_fund_balance(database, 500) == Success(None)
@@ -153,6 +153,13 @@ def test_prepare_keeps_source_and_copies_only_game_data(
 
     with closing(open_existing(ready)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        # У старых таблиц тип колонки не ограничивал хранимые значения.
+        # В копии проверять типы должны все игровые таблицы, а не только players.
+        non_strict = conn.execute("""
+            SELECT name FROM pragma_table_list
+            WHERE schema = 'main' AND name NOT GLOB 'sqlite_*' AND NOT strict
+        """).fetchall()
+        assert non_strict == []
         assert conn.execute("PRAGMA table_info(messages)").fetchall() == []
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute(

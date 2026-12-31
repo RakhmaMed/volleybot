@@ -23,7 +23,13 @@ from .db import (
 )
 from .services import BotStateService, PollService
 from .types import PollTemplate
-from .utils import is_game_skipped, next_game_moscow
+from .utils import (
+    WEEKDAY_TO_INDEX,
+    enabled_paid_polls,
+    is_game_skipped,
+    next_game_moscow,
+    previous_hall_day,
+)
 
 MONTHLY_MISFIRE_GRACE_SECONDS = 60 * 60
 MONTHLY_RECONCILIATION_JOB_ID = "monthly_subs_reconcile"
@@ -36,7 +42,7 @@ def _upcoming_game_is_skipped(poll_template_id: int) -> bool:
 
     # Опрос может открываться за несколько дней до игры.
     for poll in get_poll_templates():
-        if poll.get("id") != poll_template_id:
+        if poll["id"] != poll_template_id:
             continue
         game = next_game_moscow(poll, datetime.now(ZoneInfo("UTC")))
         return is_game_skipped(game.date(), poll_template_id, skips)
@@ -184,15 +190,8 @@ def reconcile_monthly_subscription_jobs(
     poll_service: PollService,
 ) -> None:
     """Восстанавливает месячные jobs из актуального состояния БД."""
-    enabled_poll_templates = [
-        poll for poll in get_poll_templates() if int(poll.get("enabled", 1) or 0) == 1
-    ]
     _schedule_monthly_subscription_poll(
-        scheduler,
-        bot,
-        bot_state_service,
-        poll_service,
-        enabled_poll_templates,
+        scheduler, bot, bot_state_service, poll_service, get_poll_templates()
     )
 
 
@@ -252,9 +251,7 @@ def setup_scheduler(
 
     # Загружаем шаблоны опросов из БД
     poll_templates = get_poll_templates()
-    enabled_poll_templates = [
-        poll for poll in poll_templates if int(poll.get("enabled", 1) or 0) == 1
-    ]
+    enabled_poll_templates = [poll for poll in poll_templates if poll["enabled"] == 1]
     disabled_count = len(poll_templates) - len(enabled_poll_templates)
 
     if not poll_templates:
@@ -285,7 +282,7 @@ def setup_scheduler(
     )
 
     _schedule_monthly_subscription_poll(
-        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
+        scheduler, bot, bot_state_service, poll_service, poll_templates
     )
 
 
@@ -320,16 +317,14 @@ def refresh_scheduler(
 
     # Перезагружаем из БД
     poll_templates = get_poll_templates()
-    enabled_poll_templates = [
-        poll for poll in poll_templates if int(poll.get("enabled", 1) or 0) == 1
-    ]
+    enabled_poll_templates = [poll for poll in poll_templates if poll["enabled"] == 1]
 
     _apply_scheduler_jobs(
         scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
     )
 
     _schedule_monthly_subscription_poll(
-        scheduler, bot, bot_state_service, poll_service, enabled_poll_templates
+        scheduler, bot, bot_state_service, poll_service, poll_templates
     )
 
     logging.info(
@@ -354,18 +349,16 @@ def _apply_scheduler_jobs(
     )
 
     for poll_config in enabled_poll_templates:
-        poll_name: str = poll_config["name"]
-        poll_template_id = int(poll_config.get("id", 0) or 0)
-
+        poll_name = poll_config["name"]
+        poll_template_id = poll_config["id"]
         # Время открытия опроса
-        open_day: str = poll_config.get("open_day", "*")
-        open_hour_utc: int = poll_config.get("open_hour_utc", 0)
-        open_minute_utc: int = poll_config.get("open_minute_utc", 0)
-
+        open_day = poll_config["open_day"]
+        open_hour_utc = poll_config["open_hour_utc"]
+        open_minute_utc = poll_config["open_minute_utc"]
         # Время проведения игры
-        game_day: str = poll_config.get("game_day", "*")
-        game_hour_utc: int = poll_config.get("game_hour_utc", 0)
-        game_minute_utc: int = poll_config.get("game_minute_utc", 0)
+        game_day = poll_config["game_day"]
+        game_hour_utc = poll_config["game_hour_utc"]
+        game_minute_utc = poll_config["game_minute_utc"]
 
         # === Задача открытия опроса ===
         # Используем poll_template_id вместо индекса для стабильных job_id
@@ -384,7 +377,7 @@ def _apply_scheduler_jobs(
             bot,
             bot_state_service,
             poll_service,
-            poll_template_id=int(poll_config.get("id", 0) or 0) or None,
+            poll_template_id=poll_template_id,
         )
 
         scheduler.add_job(
@@ -423,18 +416,13 @@ def _apply_scheduler_jobs(
         if game_day != "*":
             # Если время закрытия перешло на предыдущий день, корректируем день недели
             if game_hour_utc * 60 + game_minute_utc < 30:
-                days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-                try:
-                    day_idx = days.index(game_day)
-                    current_close_day = days[(day_idx - 1) % 7]
-                except ValueError:
-                    pass
+                current_close_day = previous_hall_day(game_day)
             close_trigger_kwargs["day_of_week"] = current_close_day
 
         close_job: Callable[[], Awaitable[None]] = create_close_poll_job(
             bot,
             poll_service,
-            poll_template_id=int(poll_config.get("id", 0) or 0) or None,
+            poll_template_id=poll_template_id,
         )
 
         scheduler.add_job(
@@ -494,13 +482,7 @@ def _schedule_monthly_subscription_poll(
         )
         return
 
-    # Месячный опрос имеет смысл только для платных включённых залов:
-    # именно по ним потом считаются абонементы и очищаются подписки.
-    paid_polls = [
-        p
-        for p in poll_templates
-        if int(p.get("cost", 0) or 0) > 0 and int(p.get("enabled", 1) or 0) == 1
-    ]
+    paid_polls = enabled_paid_polls(poll_templates)
     if not paid_polls:
         logging.info("ℹ️ Платные опросы не найдены, месячный опрос не запланирован")
         return
@@ -527,24 +509,18 @@ def _schedule_monthly_subscription_poll(
         utc_start = month_start_moscow.astimezone(utc_tz)
         utc_end = next_month_start_moscow.astimezone(utc_tz)
         end_date = (utc_end - timedelta(seconds=1)).date()
-        day_map = {
-            "mon": 0,
-            "tue": 1,
-            "wed": 2,
-            "thu": 3,
-            "fri": 4,
-            "sat": 5,
-            "sun": 6,
-        }
         last_game: datetime | None = None
         for poll in paid_polls:
-            hall_id = int(poll.get("id", 0) or 0)
-            game_day = str(poll.get("game_day", "*"))
-            game_hour_utc = int(poll.get("game_hour_utc", 0) or 0)
-            game_minute_utc = int(poll.get("game_minute_utc", 0) or 0)
+            hall_id = poll["id"]
+            game_day = poll["game_day"]
+            game_hour_utc = poll["game_hour_utc"]
+            game_minute_utc = poll["game_minute_utc"]
             current_date = utc_start.date()
             while current_date <= end_date:
-                if game_day == "*" or day_map.get(game_day) == current_date.weekday():
+                if (
+                    game_day == "*"
+                    or WEEKDAY_TO_INDEX[game_day] == current_date.weekday()
+                ):
                     dt_utc = datetime(
                         current_date.year,
                         current_date.month,

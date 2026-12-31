@@ -79,10 +79,10 @@ def _find_inconsistent_poll_templates() -> list[str]:
     """Возвращает список шаблонов с неконсистентными cost/cost_per_game."""
     inconsistent: list[str] = []
     for template in get_poll_templates():
-        cost = int(template.get("cost", 0) or 0)
-        cost_per_game = int(template.get("cost_per_game", 0) or 0)
+        cost = template["cost"]
+        cost_per_game = template["cost_per_game"]
         if cost_per_game == 0 and cost != 0:
-            name = str(template.get("name", ""))
+            name = template["name"]
             inconsistent.append(f"• {name}: cost={cost}, cost_per_game={cost_per_game}")
     return inconsistent
 

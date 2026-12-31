@@ -15,6 +15,7 @@ from aiogram.types import (
 
 from src.handlers import register_handlers
 from src.services import BotStateService, PollService
+from tests.poll_templates import make_poll_template
 
 
 @pytest.mark.asyncio
@@ -460,18 +461,10 @@ class TestPlayerCommand:
             "balance": 0,
         }
         mock_get_templates.return_value = [
-            {
-                "id": 1,
-                "name": "Пятница",
-                "place": "Зал №1",
-                "subs": [12345],
-            },
-            {
-                "id": 2,
-                "name": "Среда",
-                "place": "",
-                "subs": [],
-            },
+            make_poll_template(
+                "Пятница", 1, place="Зал №1", cost_per_game=1500, subs=(12345,)
+            ),
+            make_poll_template("Среда", 2, place="", cost=0),
         ]
 
         dp.workflow_data.update(
@@ -621,12 +614,7 @@ class TestPlayerCommand:
             },
         ]
         mock_get_templates.return_value = [
-            {
-                "id": 1,
-                "name": "Пятница",
-                "place": "Зал №1",
-                "subs": [2],
-            }
+            make_poll_template("Пятница", place="Зал №1", cost_per_game=1500, subs=(2,))
         ]
 
         dp.workflow_data.update(
@@ -690,12 +678,12 @@ class TestPlayerCommand:
             for player_id in range(1, player_count + 1)
         ]
         mock_get_templates.return_value = [
-            {
-                "id": 1,
-                "name": "Среда <вечер>",
-                "place": "Зал & площадка",
-                "subs": list(range(1, player_count + 1)),
-            }
+            make_poll_template(
+                "Среда <вечер>",
+                place="Зал & площадка",
+                cost_per_game=1500,
+                subs=tuple(range(1, player_count + 1)),
+            )
         ]
         dp.workflow_data.update(
             {

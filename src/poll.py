@@ -5,10 +5,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from .config import MAX_PLAYERS, RESERVE_PLAYERS
 from .db import get_player_info
+from .types import MonthlyVotes
 from .utils import normalize_telegram_username
 
 SUBSCRIPTION_PRIORITY_WINDOW_HOURS = 14
@@ -101,7 +102,9 @@ class PollData(BaseModel):
     option_poll_names: list[str | None] = Field(
         default_factory=list, description="Соответствие опция → poll_name"
     )
-    monthly_votes: dict[int, list[int]] = Field(
+    # В старом poll_state ключи JSON строковые, но индексы вариантов нельзя
+    # приводить из строк или bool: это меняет выбор зала при восстановлении.
+    monthly_votes: MonthlyVotes[StrictInt] = Field(
         default_factory=dict, description="Выборы пользователей в месячном опросе"
     )
     target_month: str | None = Field(

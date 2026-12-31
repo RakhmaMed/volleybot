@@ -1,4 +1,4 @@
-"""Проверяем испорченные копии v11, не касаясь ни одной рабочей базы."""
+"""Проверяем испорченные копии БД, не касаясь ни одной рабочей базы."""
 
 import sqlite3
 from contextlib import closing
@@ -16,7 +16,7 @@ from src.types import InvariantViolation
     ("damage", "problem"),
     [
         ("PRAGMA application_id = 123", "application_id"),
-        ("PRAGMA user_version = 12", "user_version"),
+        ("PRAGMA user_version = 11", "user_version"),
         ("ALTER TABLE players DROP COLUMN fullname", "players.fullname"),
         ("ALTER TABLE players ADD COLUMN extra TEXT", "players.extra"),
         ("DROP INDEX idx_games_status", "idx_games_status"),
@@ -159,9 +159,9 @@ def test_validate_distinguishes_global_skips_and_refunds_per_player(
     assert temp_db.read_bytes() == before
 
 
-@pytest.mark.parametrize("value", [None, "", "1.5", "150руб", "1_000", b"123"])
+@pytest.mark.parametrize("value", [None, "", "1.5", "150руб", "1_000"])
 def test_fund_must_be_integer_text_at_validation_and_startup(
-    test_db: db2.DB, temp_db: Path, value: str | bytes | None
+    test_db: db2.DB, temp_db: Path, value: str | None
 ) -> None:
     # None означает отсутствие записи. Среди остальных примеров есть значения,
     # которые SQLite CAST или Python int() молча приняли бы за целое число.
@@ -295,7 +295,7 @@ def test_negative_fund_is_valid_for_both_apis(test_db: db2.DB, temp_db: Path) ->
     hall = db.save_poll_template({"name": "Зал", "message": "Игра"})
     assert hall is not None
     payment = db2.record_hall_payment_atomic(test_db, 1, hall, "2025-02", 6000, "Зал")
-    assert payment == Success("success")
+    assert payment == Success(None)
     validate_database(temp_db)
     db.init_db()
     assert db2.get_fund_balance(test_db) == Success(-3500)

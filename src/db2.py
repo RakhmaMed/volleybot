@@ -6,14 +6,11 @@ import logging
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from functools import wraps
 from typing import Concatenate, Literal
 
-from returns.iterables import Fold
-from returns.pipeline import flow
-from returns.pointfree import bind, map_
-from returns.result import Failure, Result, Success, safe
+from returns.result import Failure, Success, safe
 
 from .db_fund import (
     FUND_BALANCE_KEY,
@@ -23,6 +20,7 @@ from .db_fund import (
 )
 from .db_schema import SCHEMA_VERSION as SCHEMA_VERSION
 from .db_schema import open_existing
+from .db_votes import read_monthly_votes, valid_option_ids
 from .types import (
     AlreadyExists,
     ConstraintKind,
@@ -36,14 +34,17 @@ from .types import (
     InvalidData,
     InvariantViolation,
     JsonValue,
+    MonthlyVotes,
     NotFound,
     Player,
+    PlayerId,
     PlayerStats,
     PollTemplate,
     PollTemplateInput,
     SingleGameIncomeRow,
     SingleGameIncomeStats,
     StorageFailure,
+    SubscribersByTemplateId,
     TransactionMode,
 )
 from .utils import normalize_telegram_username
@@ -75,59 +76,58 @@ class DB:
         self.conn.close()
 
 
-def map_sqlite_error(
-    error: sqlite3.Error,
-    *,
-    operation: str,
-) -> DBError:
+class _InvalidField(sqlite3.DataError):
+    """Ошибка формата на границе SQLite, а не произвольный ValueError из кода."""
+
+    def __init__(self, field: str, detail: str):
+        super().__init__(detail)
+        self.error = InvalidData(field, detail)
+
+
+def _integer(value: object, field: str) -> int:
+    # Приведение через int() на границе SQLite молча обрезало бы дробную сумму.
+    if type(value) is not int:
+        raise _InvalidField(field, "Ожидалось целое число")
+    return value
+
+
+def _poll_id(value: object) -> str:
+    # TEXT affinity в SQLite иначе приравняет числовой аргумент к строковому ID.
+    if not isinstance(value, str):
+        raise _InvalidField("poll_id", "Ожидался строковый идентификатор опроса")
+    return value
+
+
+# Python 3.15 не экспортирует расширенный код SQLite для таблиц STRICT.
+_SQLITE_CONSTRAINT_DATATYPE = 3091
+
+_CONSTRAINT_KINDS = {
+    _SQLITE_CONSTRAINT_DATATYPE: ConstraintKind.DATATYPE,
+    sqlite3.SQLITE_CONSTRAINT_UNIQUE: ConstraintKind.UNIQUE,
+    sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY: ConstraintKind.PRIMARY_KEY,
+    sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY: ConstraintKind.FOREIGN_KEY,
+    sqlite3.SQLITE_CONSTRAINT_CHECK: ConstraintKind.CHECK,
+    sqlite3.SQLITE_CONSTRAINT_NOTNULL: ConstraintKind.NOT_NULL,
+}
+
+
+def map_sqlite_error(error: sqlite3.Error, *, operation: str) -> DBError:
     """Преобразует ошибку SQLite в соответствующий объект DBError."""
-    if isinstance(error, FundBalanceError):
-        return InvariantViolation(str(error))
-    code = getattr(error, "sqlite_errorcode", None)
-    name = getattr(error, "sqlite_errorname", None)
-    detail = str(error)
-
-    if isinstance(error, sqlite3.IntegrityError):
-        match code:
-            case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
-                return ConstraintViolation(
-                    kind=ConstraintKind.UNIQUE,
-                    operation=operation,
-                    detail=detail,
-                )
-            case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-                return ConstraintViolation(
-                    kind=ConstraintKind.PRIMARY_KEY,
-                    operation=operation,
-                    detail=detail,
-                )
-            case sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
-                return ConstraintViolation(
-                    kind=ConstraintKind.FOREIGN_KEY,
-                    operation=operation,
-                    detail=detail,
-                )
-            case sqlite3.SQLITE_CONSTRAINT_CHECK:
-                return ConstraintViolation(
-                    kind=ConstraintKind.CHECK,
-                    operation=operation,
-                    detail=detail,
-                )
-            case sqlite3.SQLITE_CONSTRAINT_NOTNULL:
-                return ConstraintViolation(
-                    kind=ConstraintKind.NOT_NULL,
-                    operation=operation,
-                    detail=detail,
-                )
-            case _:
-                pass
-
-    return StorageFailure(
-        operation=operation,
-        sqlite_code=code,
-        sqlite_name=name,
-        detail=detail,
-    )
+    match error:
+        case _InvalidField(error=invalid):
+            return invalid
+        case FundBalanceError():
+            return InvariantViolation(str(error))
+        case sqlite3.IntegrityError(sqlite_errorcode=code) if code in _CONSTRAINT_KINDS:
+            return ConstraintViolation(_CONSTRAINT_KINDS[code], operation, str(error))
+        case _:
+            # У исключений, созданных не самим SQLite, кода и имени может не быть.
+            return StorageFailure(
+                operation=operation,
+                sqlite_code=getattr(error, "sqlite_errorcode", None),
+                sqlite_name=getattr(error, "sqlite_errorname", None),
+                detail=str(error),
+            )
 
 
 def _rollback_best_effort(
@@ -259,7 +259,7 @@ def save_state(db: DB, key: str, value: object) -> DBResult[None]:
             InvariantViolation("Нельзя перезаписать fund_balance через save_state")
         )
 
-    def persist(payload: str) -> DBResult[None]:
+    def persist(payload: str) -> None:
         db.logger.debug(
             f"Сохранение состояния: ключ='{key}', "
             f"размер данных={len(payload)} байт"
@@ -275,14 +275,10 @@ def save_state(db: DB, key: str, value: object) -> DBResult[None]:
             (key, payload),
         )
         db.logger.debug(f"✅ Состояние '{key}' успешно сохранено")
-        return Success(None)
 
     return serialize_json(value).alt(
-        lambda error: InvalidData(
-            field=key,
-            detail=str(error),
-        )
-    ).bind(persist)
+        lambda error: InvalidData(field=key, detail=str(error))
+    ).map(persist)
 
 
 @transactional
@@ -318,13 +314,13 @@ def _player_from_row(row: sqlite3.Row) -> Player:
         "fullname": row["fullname"],
         "ball_donate": bool(row["ball_donate"]),
         "is_guest": bool(row["is_guest"]),
-        "balance": int(row["balance"] or 0),
+        "balance": _integer(row["balance"], "players.balance"),
     }
 
 @transactional
 def insert_player(db: DB, player_id: int) -> DBResult[None]:
     db.conn.execute(
-        "INSERT OR IGNORE INTO players (id, name, fullname) VALUES (?, ?, ?)",
+        "INSERT INTO players (id, name, fullname) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
         (player_id, f"user{player_id}", f"User {player_id}"),
     )
     return Success(None)
@@ -354,7 +350,7 @@ def _get_player_balance(db: DB, user_id: int) -> DBResult[int]:
     ).fetchone()
 
     if row:
-        return Success(int(row["balance"]))
+        return Success(_integer(row["balance"], "players.balance"))
     return Failure(NotFound(entity="player", key=user_id))
 
 @query
@@ -380,7 +376,7 @@ def _update_player_balance(db: DB, player_id: int, amount: int) -> DBResult[None
         (amount, player_id),
     )
     if cursor.rowcount == 0:
-        return Failure(NotFound(entity="player", key=player_id))
+        return Failure(NotFound("player", player_id))
     return Success(None)
 
 @transactional
@@ -388,31 +384,15 @@ def update_player_balance(db: DB, player_id: int, amount: int) -> DBResult[None]
     return _update_player_balance(db, player_id, amount)
 
 
-# TODO: проверить, необходима ли эта избыточность
-# когда ты задаёшь значение, а потом проверяешь его
 @transactional
 def toggle_player_ball_donate(db: DB, user_id: int) -> DBResult[bool]:
-    cursor = db.conn.execute(
-        """
-        UPDATE players
-        SET ball_donate = CASE
-            WHEN COALESCE(ball_donate, 0) = 0 THEN 1
-            ELSE 0
-        END
-        WHERE id = ?
-        """,
-        (user_id,),
-    )
-    if cursor.rowcount == 0:
-        return Failure(NotFound(entity="player", key=user_id))
-
     row = db.conn.execute(
-        "SELECT ball_donate FROM players WHERE id = ?", (user_id,)
+        "UPDATE players SET ball_donate = 1 - ball_donate WHERE id = ? RETURNING ball_donate",
+        (user_id,),
     ).fetchone()
-
-    if row:
-        return Success(bool(row[0]))
-    return Failure(NotFound(entity="player", key=user_id))
+    if row is None:
+        return Failure(NotFound("player", user_id))
+    return Success(bool(row[0]))
 
 
 @transactional
@@ -482,98 +462,77 @@ def ensure_player(db: DB, user_id: int, name: str | None = None, fullname: str |
     return Success(None)
 
 
-def makePollTemplate(
-    row: sqlite3.Row,
-    subs: list[int] | None = None,
-) -> PollTemplate:
+def makePollTemplate(row: sqlite3.Row, subs: list[PlayerId]) -> PollTemplate:
     """Преобразует строку poll_templates в тип приложения."""
     return {
-        "id": int(row["id"]),
-        "name": str(row["name"]),
-        "place": str(row["place"] or ""),
-        "message": str(row["message"]),
-        "open_day": str(row["open_day"]),
-        "open_hour_utc": int(row["open_hour_utc"]),
-        "open_minute_utc": int(row["open_minute_utc"]),
-        "game_day": str(row["game_day"]),
-        "game_hour_utc": int(row["game_hour_utc"]),
-        "game_minute_utc": int(row["game_minute_utc"]),
-        "cost": int(row["cost"]),
-        "cost_per_game": int(row["cost_per_game"]),
-        "enabled": int(row["enabled"]),
-        "created_at": str(row["created_at"]),
-        "updated_at": str(row["updated_at"]),
-        "subs": list(subs or ()),
+        "id": row["id"],
+        "name": row["name"],
+        "place": row["place"],
+        "message": row["message"],
+        "open_day": row["open_day"],
+        "open_hour_utc": _integer(row["open_hour_utc"], "poll_templates.open_hour_utc"),
+        "open_minute_utc": _integer(row["open_minute_utc"], "poll_templates.open_minute_utc"),
+        "game_day": row["game_day"],
+        "game_hour_utc": _integer(row["game_hour_utc"], "poll_templates.game_hour_utc"),
+        "game_minute_utc": _integer(row["game_minute_utc"], "poll_templates.game_minute_utc"),
+        "cost": _integer(row["cost"], "poll_templates.cost"),
+        "cost_per_game": _integer(row["cost_per_game"], "poll_templates.cost_per_game"),
+        "enabled": _integer(row["enabled"], "poll_templates.enabled"),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "subs": subs,
     }
+
+
+def _templates_with_subscribers(db: DB, rows: list[sqlite3.Row]) -> list[PollTemplate]:
+    subs: SubscribersByTemplateId = defaultdict(list)
+    for template_id, player_id in db.conn.execute(
+        "SELECT poll_template_id, user_id FROM poll_subscriptions"
+    ):
+        subs[template_id].append(player_id)
+    return [makePollTemplate(row, subs[row["id"]]) for row in rows]
 
 
 @transactional
 def get_poll_templates(db: DB) -> DBResult[list[PollTemplate]]:
     """Возвращает все шаблоны опросов из БД."""
-    template_rows = db.conn.execute(
-        "SELECT * FROM poll_templates ORDER BY id"
-    ).fetchall()
-    subs_by_template: dict[int, list[int]] = defaultdict(list)
-    sub_rows = db.conn.execute(
-        "SELECT poll_template_id, user_id FROM poll_subscriptions"
-    ).fetchall()
-    for sub_row in sub_rows:
-        subs_by_template[int(sub_row["poll_template_id"])].append(
-            int(sub_row["user_id"])
-        )
+    rows = db.conn.execute("SELECT * FROM poll_templates ORDER BY id").fetchall()
+    return Success(_templates_with_subscribers(db, rows))
 
-    templates = [
-        makePollTemplate(row, subs_by_template.get(int(row["id"]), []))
-        for row in template_rows
-    ]
-    return Success(templates)
+
+_INSERT_SUBSCRIPTION = """
+    INSERT INTO poll_subscriptions (poll_template_id, user_id) VALUES (?, ?)
+    ON CONFLICT(poll_template_id, user_id) DO NOTHING
+"""
 
 
 @transactional
-def add_poll_subscription(db: DB, poll_template_id: int, user_id: int) \
-    -> DBResult[None]:
+def add_poll_subscription(db: DB, poll_template_id: int, user_id: int) -> DBResult[None]:
     """Добавляет игрока в подписчики конкретного шаблона опроса."""
-    hall_row = db.conn.execute(
-        "SELECT 1 FROM poll_templates WHERE id = ?",
-        (poll_template_id,),
-    ).fetchone()
-    if hall_row is None:
-        return Failure(NotFound(entity="hall", key=poll_template_id))
-
-    player_row = db.conn.execute(
-        "SELECT 1 FROM players WHERE id = ?",
-        (user_id,),
-    ).fetchone()
-    if player_row is None:
-        return Failure(NotFound(entity="player", key=user_id))
-
-
-    existing_row = db.conn.execute(
-        """
-        SELECT 1 FROM poll_subscriptions
-        WHERE poll_template_id = ? AND user_id = ?
-        """,
-        (poll_template_id, user_id),
-    ).fetchone()
-    if existing_row is not None:
+    try:
+        cursor = db.conn.execute(_INSERT_SUBSCRIPTION, (poll_template_id, user_id))
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+            raise
+        # SQLite не указывает, какой из двух внешних ключей нарушен.
+        # Если отсутствуют оба, сохраняем приоритет ошибки по залу.
+        hall = db.conn.execute(
+            "SELECT 1 FROM poll_templates WHERE id = ?", (poll_template_id,)
+        ).fetchone()
+        if hall is None:
+            return Failure(NotFound("hall", poll_template_id))
+        return Failure(NotFound("player", user_id))
+    if cursor.rowcount == 0:
         return Failure(AlreadyExists("poll_subscription", (poll_template_id, user_id)))
-
-    db.conn.execute(
-        """
-        INSERT INTO poll_subscriptions (poll_template_id, user_id)
-        VALUES (?, ?)
-        """,
-        (poll_template_id, user_id),
-    )
     return Success(None)
 
 @transactional
 def save_poll_template(
     db: DB,
-    template: PollTemplateInput,
+    template: PollTemplateInput | PollTemplate,
     *,
     match_by: Literal["name", "id"] = "name",
-) -> Result[int, str]:
+) -> DBResult[int]:
     """Сохраняет или обновляет шаблон опроса и его подписчиков.
 
     По умолчанию сохраняет старое поведение: upsert по уникальному ``name``.
@@ -581,7 +540,7 @@ def save_poll_template(
     только UPDATE существующей строки без создания нового шаблона.
     """
     if match_by not in {"name", "id"}:
-        return Failure("match_by должен быть 'name' или 'id'")
+        return Failure(InvalidData("match_by", "Ожидалось 'name' или 'id'"))
 
     values = (
         template["name"],
@@ -594,12 +553,12 @@ def save_poll_template(
         template.get("game_hour_utc", 0),
         template.get("game_minute_utc", 0),
         template.get("cost", 0),
-        template.get("cost_per_game", 1500),
+        template.get("cost_per_game", 0),
         template.get("enabled", 1),
     )
 
     if match_by == "name":
-        db.conn.execute(
+        row = db.conn.execute(
             """
             INSERT INTO poll_templates (
                 name, place, message, open_day, open_hour_utc, open_minute_utc,
@@ -618,16 +577,14 @@ def save_poll_template(
                 cost_per_game = excluded.cost_per_game,
                 enabled = excluded.enabled,
                 updated_at = CURRENT_TIMESTAMP
+            RETURNING id
             """,
             values,
-        )
-        row = db.conn.execute(
-            "SELECT id FROM poll_templates WHERE name = ?", (template["name"],)
         ).fetchone()
-        poll_template_id = int(row[0])
+        poll_template_id = row[0]
     else:
         if "id" not in template:
-            return Failure("Для обновления по id требуется поле 'id'")
+            return Failure(InvalidData("id", "Для обновления нужен ID зала"))
         poll_template_id = template["id"]
         try:
             cursor = db.conn.execute(
@@ -651,25 +608,24 @@ def save_poll_template(
                 """,
                 (*values, poll_template_id),
             )
-        except sqlite3.IntegrityError:
-            return Failure("Имя должно быть уникальным")
+        except sqlite3.IntegrityError as error:
+            # В шаблоне уникально только имя. CHECK и NOT NULL должен
+            # классифицировать общий адаптер, а не обработчик переименования.
+            if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                return Failure(AlreadyExists("hall", template["name"]))
+            raise
         if cursor.rowcount == 0:
-            return Failure("❌ Ошибка при обновлении шаблона опроса")
+            return Failure(NotFound("hall", poll_template_id))
 
-    # Обновляем подписчиков если они переданы
     if "subs" in template:
         db.conn.execute(
             "DELETE FROM poll_subscriptions WHERE poll_template_id = ?",
             (poll_template_id,),
         )
-        for user_id in template["subs"]:
-            db.conn.execute(
-                """
-                INSERT OR IGNORE INTO poll_subscriptions (poll_template_id, user_id)
-                VALUES (?, ?)
-                """,
-                (poll_template_id, user_id),
-            )
+        db.conn.executemany(
+            _INSERT_SUBSCRIPTION,
+            ((poll_template_id, user_id) for user_id in template["subs"]),
+        )
     return Success(poll_template_id)
 
 
@@ -789,7 +745,7 @@ def update_player_and_fund_balance_atomic(
         poll_name_snapshot: Историческое имя зала (необязательно)
 
     Returns:
-        True если все операции успешны, иначе False
+        Success(None) или Failure с причиной отказа всей оплаты.
     """
 
     return (
@@ -828,7 +784,7 @@ def update_player_and_transaction_atomic(
         poll_name_snapshot: Историческое имя зала (необязательно)
 
     Returns:
-        True если все операции успешны, иначе False
+        Success(None) или Failure с причиной отказа операции.
     """
     return (
         _update_player_balance(db, player_id=player_id, amount=amount) \
@@ -856,6 +812,7 @@ def get_unpaid_halls(db: DB, month: str) -> DBResult[list[PollTemplate]]:
     Returns:
         Список шаблонов опросов с cost_per_game > 0, не имеющих записи в hall_payments
     """
+    _check_month(month)
     template_rows = db.conn.execute(
         """
         SELECT pt.*
@@ -868,19 +825,7 @@ def get_unpaid_halls(db: DB, month: str) -> DBResult[list[PollTemplate]]:
         """,
         (month,),
     ).fetchall()
-    subs_by_template: dict[int, list[int]] = defaultdict(list)
-    sub_rows = db.conn.execute(
-        "SELECT poll_template_id, user_id FROM poll_subscriptions"
-    ).fetchall()
-    for sub_row in sub_rows:
-        subs_by_template[int(sub_row["poll_template_id"])].append(
-            int(sub_row["user_id"])
-        )
-    templates = [
-        makePollTemplate(row, subs_by_template.get(int(row["id"]), []))
-        for row in template_rows
-    ]
-    return Success(templates)
+    return Success(_templates_with_subscribers(db, template_rows))
 
 # deprecated
 @transactional
@@ -894,8 +839,9 @@ def record_hall_payment(db: DB, poll_template_id: int, month: str, amount: int) 
         amount: Сумма оплаты
 
     Returns:
-        True если запись успешно добавлена, False при ошибке
+        Success(None) или Failure с ошибкой SQLite, включая нарушения ограничений.
     """
+    _check_month(month)
     db.conn.execute(
         """
         INSERT INTO hall_payments (poll_template_id, month, amount)
@@ -917,64 +863,28 @@ def record_hall_payment_atomic(
     month: str,
     amount: int,
     poll_name: str,
-) -> DBResult[str]:
-    """
-    Атомарно записывает оплату зала, уменьшает кассу и добавляет транзакцию.
+) -> DBResult[None]:
+    """Аренда, списание из кассы и проводка за администратора — одна операция."""
+    _check_month(month)
+    # Повтор определяется залом и месяцем, а не плательщиком. Любое другое
+    # ограничение (включая внешний ключ зала) передаём общему адаптеру.
+    cursor = db.conn.execute(
+        """INSERT INTO hall_payments (poll_template_id, month, amount)
+           VALUES (?, ?, ?) ON CONFLICT(poll_template_id, month) DO NOTHING""",
+        (poll_template_id, month, amount),
+    )
+    if cursor.rowcount == 0:
+        return Failure(AlreadyExists("hall_payment", (poll_template_id, month)))
 
-    Используется при оплате зала из кассы, где все три операции должны
-    выполниться вместе или откатиться целиком.
-
-    Args:
-        payer_id: ID администратора, производящего оплату
-        poll_template_id: ID шаблона опроса
-        month: Месяц в формате "YYYY-MM"
-        amount: Сумма оплаты (положительная)
-        poll_name: Название зала для транзакции
-
-    Returns:
-        "success" если все операции успешны
-        "duplicate" если зал уже был оплачен за этот месяц
-        "error" для прочих ошибок
-    """
-    # 1. Записать оплату зала
-    try:
-        db.conn.execute(
-            """
-            INSERT INTO hall_payments (poll_template_id, month, amount)
-            VALUES (?, ?, ?)
-            """,
-            (poll_template_id, month, amount),
-        )
-    except sqlite3.IntegrityError:
-        db.logger.warning(
-            f"⚠️ Зал {poll_name} за {month} уже оплачен"
-        )
-        return Failure(AlreadyExists("poll_subscription", (poll_template_id, player_id)))
-
-    # 2. Уменьшить баланс кассы
     change_fund_balance(db.conn, -amount)
-
-    # 3. Добавить транзакцию
-    db.conn.execute(
-        """
-        INSERT INTO transactions (
-            player_id, amount, description, poll_template_id, poll_name_snapshot
-        ) VALUES (?, ?, ?, ?, ?)
-        """,
-        (
-            player_id,
-            -amount,
-            f"Оплата зала: {poll_name} ({month})",
-            poll_template_id,
-            poll_name,
-        ),
+    return _insert_transaction(
+        db,
+        player_id=player_id,
+        amount=-amount,
+        description=f"Оплата зала: {poll_name} ({month})",
+        poll_template_id=poll_template_id,
+        poll_name_snapshot=poll_name,
     )
-
-    db.logger.info(
-        f"🏟 Атомарно оплачен зал {poll_name} за {month}: {amount}₽, "
-        f"касса -{amount}₽, транзакция добавлена"
-    )
-    return Success("success")
 
 
 @transactional
@@ -1001,12 +911,7 @@ def create_game(
     final_message_id: int | None = None,
     last_info_text: str = "⏳ Идёт сбор голосов...",
 ) -> DBResult[None]:
-    """
-    Создаёт или обновляет запись игры/голосования.
-
-    Returns:
-        True если запись успешно создана/обновлена, иначе False
-    """
+    """Создаёт или обновляет запись игры/голосования."""
     db.conn.execute(
         """
         INSERT INTO games (
@@ -1038,7 +943,7 @@ def create_game(
             updated_at = CURRENT_TIMESTAMP
         """,
         (
-            poll_id,
+            _poll_id(poll_id),
             kind,
             status,
             poll_template_id,
@@ -1080,7 +985,7 @@ def update_game_info_message(
             updated_at = CURRENT_TIMESTAMP
         WHERE poll_id = ?
         """,
-        (info_message_id, last_info_text, poll_id),
+        (info_message_id, last_info_text, _poll_id(poll_id)),
     )
     if cursor.rowcount == 0:
         return Failure(NotFound(entity="game", key=poll_id))
@@ -1095,7 +1000,7 @@ def update_game_last_info_text(db: DB, poll_id: str, text: str) -> DBResult[None
         SET last_info_text = ?, updated_at = CURRENT_TIMESTAMP
         WHERE poll_id = ?
         """,
-        (text, poll_id),
+        (text, _poll_id(poll_id)),
     )
     if cursor.rowcount == 0:
         return Failure(NotFound(entity="game", key=poll_id))
@@ -1121,7 +1026,7 @@ def close_game(
             updated_at = CURRENT_TIMESTAMP
         WHERE poll_id = ?
         """,
-        (status, closed_at, final_message_id, poll_id),
+        (status, closed_at, final_message_id, _poll_id(poll_id)),
     )
     if cursor.rowcount == 0:
         return Failure(NotFound(entity="game", key=poll_id))
@@ -1132,6 +1037,8 @@ def close_game(
 def save_monthly_vote(db: DB, game_poll_id: str, player_id: int, option_ids: list[int]) \
     -> DBResult[None]:
     """Сохраняет выбор пользователя в месячном голосовании."""
+    if not valid_option_ids(option_ids):
+        return Failure(InvalidData("option_ids", "Ожидался список индексов вариантов"))
     db.conn.execute(
         """
         INSERT INTO monthly_poll_votes (game_poll_id, player_id, option_ids_json, updated_at)
@@ -1140,69 +1047,40 @@ def save_monthly_vote(db: DB, game_poll_id: str, player_id: int, option_ids: lis
             option_ids_json = excluded.option_ids_json,
             updated_at = CURRENT_TIMESTAMP
         """,
-        (game_poll_id, player_id, json.dumps(option_ids)),
+        (_poll_id(game_poll_id), player_id, json.dumps(option_ids)),
     )
     return Success(None)
 
 
 @transactional
-def load_monthly_votes(db: DB, game_poll_id: str) -> DBResult[dict[int, list[int]]]:
-    """Возвращает сохранённые голоса месячного опроса."""
-    rows = db.conn.execute(
-        """
-        SELECT player_id, option_ids_json
-        FROM monthly_poll_votes
-        WHERE game_poll_id = ?
-        """,
-        (game_poll_id,),
-    ).fetchall()
-    def validate_option_ids(payload: JsonValue) -> Result[list[int], str]:
-        if not isinstance(payload, list) or not all(
-            isinstance(option_id, int) for option_id in payload
-        ):
-            return Failure("Некорректный формат голосов в БД")
-        return Success([
-            option_id for option_id in payload if isinstance(option_id, int)
-        ])
-
-    def parse_row(row: sqlite3.Row) -> Result[tuple[int, list[int]], str]:
-        player_id, option_ids_json = row
-        return flow(
-            deserialize_json(str(option_ids_json)).alt(str),
-            bind(validate_option_ids),
-            map_(lambda option_ids: (int(player_id), option_ids)), # pyright: ignore[reportUnknownArgumentType]
-        )
-
-    return flow(
-        Fold.collect(map(parse_row, rows), Success(())),
-        map_(dict), # pyright: ignore[reportUnknownArgumentType]
-    )
+def load_monthly_votes(db: DB, game_poll_id: str) -> DBResult[MonthlyVotes]:
+    """Возвращает все голоса либо ошибку, но никогда не частичный результат."""
+    return read_monthly_votes(db.conn, _poll_id(game_poll_id))
 
 
-def _make_game_info(row: sqlite3.Row | None, poll_id: int = 0) -> DBResult[GameInfo]:
-    if row is None:
-        return Failure(NotFound("open game", poll_id))
-
-    poll_template_id = row["poll_template_id"]
-    info_message_id = row["info_message_id"]
-    final_message_id = row["final_message_id"]
-    return Success({
-        "poll_id": str(row["poll_id"]),
+def _make_game_info(row: sqlite3.Row) -> GameInfo:
+    def optional_id(column: str) -> int | None:
+        value = row[column]
+        return None if value is None else _integer(value, f"games.{column}")
+    return {
+        "poll_id": _poll_id(row["poll_id"]),
         "kind": str(row["kind"]),
         "status": str(row["status"]),
-        "poll_template_id": int(poll_template_id) if poll_template_id is not None else None,
+        "poll_template_id": optional_id("poll_template_id"),
         "poll_name_snapshot": str(row["poll_name_snapshot"]),
         "question_snapshot": str(row["question_snapshot"]),
-        "chat_id": int(row["chat_id"]),
-        "poll_message_id": int(row["poll_message_id"]),
-        "info_message_id": int(info_message_id) if info_message_id is not None else None,
-        "final_message_id": int(final_message_id) if final_message_id is not None else None,
+        "chat_id": _integer(row["chat_id"], "games.chat_id"),
+        "poll_message_id": _integer(row["poll_message_id"], "games.poll_message_id"),
+        "info_message_id": optional_id("info_message_id"),
+        "final_message_id": optional_id("final_message_id"),
         "opened_at": str(row["opened_at"]),
         "closed_at": str(row["closed_at"]) if row["closed_at"] is not None else None,
         "game_date": str(row["game_date"]) if row["game_date"] is not None else None,
         "place_snapshot": str(row["place_snapshot"]) if row["place_snapshot"] is not None else None,
-        "cost_snapshot": int(row["cost_snapshot"]),
-        "cost_per_game_snapshot": int(row["cost_per_game_snapshot"]),
+        "cost_snapshot": _integer(row["cost_snapshot"], "games.cost_snapshot"),
+        "cost_per_game_snapshot": _integer(
+            row["cost_per_game_snapshot"], "games.cost_per_game_snapshot"
+        ),
         "options_json": str(row["options_json"]),
         "option_poll_names_json": str(row["option_poll_names_json"]),
         "last_info_text": str(row["last_info_text"]),
@@ -1213,16 +1091,18 @@ def _make_game_info(row: sqlite3.Row | None, poll_id: int = 0) -> DBResult[GameI
             if row["target_month_snapshot"] is not None
             else None
         ),
-    })
+    }
+
 
 @query
-def get_game(db: DB, poll_id: int) -> DBResult[GameInfo]:
-    """Возвращает игру по poll_id."""
+def get_game(db: DB, poll_id: str) -> DBResult[GameInfo]:
+    """По конкретному ID ожидается существующая игра, даже если она уже закрыта."""
     row = db.conn.execute(
-        "SELECT * FROM games WHERE poll_id = ?",
-        (poll_id,),
+        "SELECT * FROM games WHERE poll_id = ?", (_poll_id(poll_id),)
     ).fetchone()
-    return _make_game_info(row, poll_id)
+    if row is None:
+        return Failure(NotFound("game", poll_id))
+    return Success(_make_game_info(row))
 
 
 @transactional
@@ -1231,15 +1111,12 @@ def get_open_games(db: DB) -> DBResult[list[GameInfo]]:
     rows = db.conn.execute(
         "SELECT * FROM games WHERE status = 'open' ORDER BY opened_at"
     ).fetchall()
-    return flow(
-        Fold.collect(map(_make_game_info, rows), Success(())),
-        map_(list), # pyright: ignore[reportUnknownArgumentType]
-    )
+    return Success([_make_game_info(row) for row in rows])
 
 
 @transactional
-def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[GameInfo]:
-    """Возвращает открытую regular-игру по шаблону."""
+def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[GameInfo | None]:
+    """Перед созданием опроса отсутствие открытой игры — нормальный результат."""
     row = db.conn.execute(
         """
         SELECT *
@@ -1253,12 +1130,12 @@ def get_open_game_by_template_id(db: DB, poll_template_id: int) -> DBResult[Game
         (poll_template_id,),
     ).fetchone()
 
-    return _make_game_info(row, poll_template_id)
+    return Success(_make_game_info(row) if row is not None else None)
 
 
 @transactional
-def get_open_monthly_game(db: DB) -> DBResult[GameInfo]:
-    """Возвращает открытый месячный опрос."""
+def get_open_monthly_game(db: DB) -> DBResult[GameInfo | None]:
+    """Возвращает открытый месячный опрос или Success(None)."""
     row = db.conn.execute(
         """
         SELECT *
@@ -1268,7 +1145,7 @@ def get_open_monthly_game(db: DB) -> DBResult[GameInfo]:
         LIMIT 1
         """
     ).fetchone()
-    return _make_game_info(row)
+    return Success(_make_game_info(row) if row is not None else None)
 
 
 @transactional
@@ -1277,7 +1154,7 @@ def save_game_participants(
 ) -> DBResult[None]:
     """Сохраняет состав и финансовый итог игры."""
     db.conn.execute(
-        "DELETE FROM game_participants WHERE game_poll_id = ?", (game_poll_id,)
+        "DELETE FROM game_participants WHERE game_poll_id = ?", (_poll_id(game_poll_id),)
     )
     for participant in participants:
         db.conn.execute(
@@ -1296,7 +1173,7 @@ def save_game_participants(
                 1 if participant.get("is_subscriber") else 0,
                 1 if participant.get("is_guest") else 0,
                 participant.get("guest_free_reason", "none"),
-                int(participant.get("charged_amount", 0) or 0),
+                _integer(participant.get("charged_amount", 0), "game_participants.charged_amount"),
                 participant.get("charge_source", "none"),
                 participant.get("balance_before"),
                 participant.get("balance_after"),
@@ -1320,21 +1197,24 @@ def count_player_regular_participations(db: DB, player_id: int) -> DBResult[int]
         """,
         (player_id,),
     ).fetchone()
-    return Success(int(row[0] or 0)) if row else Failure(NotFound(entity="player", key=player_id))
+    return Success(row[0])
 
 # --- Stats
 
-@safe
-def _month_bounds(month: str) -> tuple[str, str]:
-    year_str, month_str = month.split("-")
-    year = int(year_str)
-    month_num = int(month_str)
-    start = f"{year:04d}-{month_num:02d}-01"
-    if month_num == 12:
-        end = f"{year + 1:04d}-01-01"
-    else:
-        end = f"{year:04d}-{month_num + 1:02d}-01"
-    return start, end
+def _month_bounds(month: str) -> tuple[str | None, str | None]:
+    # Отсутствие фильтра и опечатка в месяце — не одно и то же. Иначе
+    # некорректная дата незаметно превращала отчёт за месяц в отчёт за всё время.
+    if month == "":
+        return None, None
+    _check_month(month)
+    return f"{month}-01", f"{_shift_month(month, 1)}-01"
+
+
+def _check_month(month: str, field: str = "month") -> None:
+    try:
+        date.fromisoformat(f"{month}-01")
+    except ValueError as error:
+        raise _InvalidField(field, "Ожидался месяц в формате YYYY-MM") from error
 
 
 def _shift_month(month: str, delta: int) -> str:
@@ -1348,19 +1228,17 @@ def _shift_month(month: str, delta: int) -> str:
     return f"{shifted_year:04d}-{shifted_month:02d}"
 
 
-def _stats_from_row(row: sqlite3.Row, balance: int) -> Result[PlayerStats, str]:
-    if not row:
-        return Failure("no data")
-    return Success({
-        "games_total": int(row["games_total"] or 0),
-        "main_count": int(row["main_count"] or 0),
-        "reserve_count": int(row["reserve_count"] or 0),
-        "booked_count": int(row["booked_count"] or 0),
-        "subscription_games": int(row["subscription_games"] or 0),
-        "single_game_count": int(row["single_game_count"] or 0),
-        "single_game_sum": int(row["single_game_sum"] or 0),
+def _stats_from_row(row: sqlite3.Row, balance: int) -> PlayerStats:
+    return {
+        "games_total": row["games_total"],
+        "main_count": row["main_count"],
+        "reserve_count": row["reserve_count"],
+        "booked_count": row["booked_count"],
+        "subscription_games": row["subscription_games"],
+        "single_game_count": row["single_game_count"],
+        "single_game_sum": row["single_game_sum"],
         "balance": balance,
-    })
+    }
 
 @transactional
 def get_single_game_income_stats(
@@ -1374,10 +1252,9 @@ def get_single_game_income_stats(
     """
     months_back = max(months_back, 1)
     before = before_month or datetime.now(UTC).strftime("%Y-%m")
+    _check_month(before, "before_month")
     start_month = _shift_month(before, -months_back)
-    start, _ = _month_bounds(start_month).unwrap()
-    end, _ = _month_bounds(before).unwrap()
-    params: list[str] = [start, end]
+    params = [f"{start_month}-01", f"{before}-01"]
     base_where = """
         g.kind = 'regular'
         AND g.status = 'closed'
@@ -1419,12 +1296,12 @@ def get_single_game_income_stats(
         params,
     ).fetchall()
 
-    def build_row(row: sqlite3.Row | None) -> SingleGameIncomeRow:
-        games_count = int(row["games_count"] or 0) if row else 0
-        single_game_sum = int(row["single_game_sum"] or 0) if row else 0
+    def build_row(row: sqlite3.Row) -> SingleGameIncomeRow:
+        games_count = row["games_count"]
+        single_game_sum = row["single_game_sum"]
         return {
             "games_count": games_count,
-            "single_game_charges": int(row["single_game_charges"] or 0) if row else 0,
+            "single_game_charges": row["single_game_charges"],
             "single_game_sum": single_game_sum,
             "avg_income_per_game": (
                 single_game_sum / games_count if games_count > 0 else 0.0
@@ -1434,125 +1311,67 @@ def get_single_game_income_stats(
     return Success({
         "global": build_row(global_row),
         "by_poll_template_id": {
-            int(row["poll_template_id"]): build_row(row) for row in hall_rows
+            row["poll_template_id"]: build_row(row) for row in hall_rows
         },
     })
 
 
+# В знаменатель средних входят все закрытые игры, включая игры без участников.
+# COUNT(gp.player_id) не считает пустую строку, добавленную LEFT JOIN.
+_CLOSED_GAME_STATS = """
+    SELECT COUNT(DISTINCT g.poll_id) AS games_count,
+           COUNT(DISTINCT gp.player_id) AS unique_players,
+           COUNT(gp.player_id) AS interested,
+           COUNT(*) FILTER (WHERE gp.roster_bucket = 'main') AS main_count,
+           COUNT(*) FILTER (WHERE gp.charge_source = 'subscription') AS subscription_uses,
+           COUNT(*) FILTER (WHERE gp.charge_source = 'single_game') AS single_game_charges,
+           COALESCE(SUM(gp.charged_amount) FILTER (WHERE gp.charge_source = 'single_game'), 0)
+               AS single_game_sum
+    FROM games g
+    LEFT JOIN game_participants gp ON gp.game_poll_id = g.poll_id
+    WHERE g.kind = 'regular' AND g.status = 'closed'
+"""
+
+
 @transactional
-def get_stats_summary(db: DB, month: str = "") \
-    -> DBResult[GamePollStatsSummary]:
+def get_stats_summary(db: DB, month: str = "") -> DBResult[GamePollStatsSummary]:
     """Сводная статистика по regular-играм."""
-    start, end = _month_bounds(month).value_or((None, None))
-    filter_sql = ""
-    params: list[str] = []
+    start, end = _month_bounds(month)
+    game_filter = monthly_filter = tx_filter = hall_filter = ""
+    params: tuple[str, ...] = ()
     if start and end:
-        filter_sql = "AND g.closed_at >= ? AND g.closed_at < ?"
-        params.extend([start, end])
-
-    summary_row = db.conn.execute(
-        f"""
-        SELECT
-            COUNT(DISTINCT g.poll_id) AS games_count,
-            COUNT(DISTINCT gp.player_id) AS unique_players,
-            COUNT(CASE WHEN gp.charge_source = 'subscription' THEN 1 END) AS subscription_uses,
-            COUNT(CASE WHEN gp.charge_source = 'single_game' THEN 1 END) AS single_game_charges,
-            COALESCE(SUM(CASE WHEN gp.charge_source = 'single_game' THEN gp.charged_amount ELSE 0 END), 0) AS single_game_sum
-        FROM games g
-        LEFT JOIN game_participants gp ON gp.game_poll_id = g.poll_id
-        WHERE g.kind = 'regular' AND g.status = 'closed' {filter_sql}
-        """,
-        params,
-    ).fetchone()
-
-    roster_rows = db.conn.execute(
-        f"""
-        SELECT g.poll_id, COUNT(gp.player_id) AS interested
-        FROM games g
-        LEFT JOIN game_participants gp ON gp.game_poll_id = g.poll_id
-        WHERE g.kind = 'regular' AND g.status = 'closed' {filter_sql}
-        GROUP BY g.poll_id
-        """,
-        params,
-    ).fetchall()
-    main_rows = db.conn.execute(
-        f"""
-        SELECT g.poll_id, COUNT(gp.player_id) AS main_count
-        FROM games g
-        LEFT JOIN game_participants gp
-            ON gp.game_poll_id = g.poll_id AND gp.roster_bucket = 'main'
-        WHERE g.kind = 'regular' AND g.status = 'closed' {filter_sql}
-        GROUP BY g.poll_id
-        """,
-        params,
-    ).fetchall()
-    monthly_filter = ""
-    monthly_params: list[str] = []
-    if start and end:
+        params = (start, end)
+        game_filter = "AND g.closed_at >= ? AND g.closed_at < ?"
         monthly_filter = "AND opened_at >= ? AND opened_at < ?"
-        monthly_params = [start, end]
-    monthly_row = db.conn.execute(
-        f"""
-        SELECT COUNT(*) AS monthly_polls
-        FROM games
-        WHERE kind = 'monthly_subscription' {monthly_filter}
-        """,
-        monthly_params,
-    ).fetchone()
-
-    transactions_filter = ""
-    tx_params: list[str] = []
-    hall_filter = ""
-    hall_params: list[str] = []
-    if start and end:
-        transactions_filter = "WHERE created_at >= ? AND created_at < ?"
-        tx_params = [start, end]
+        tx_filter = "AND created_at >= ? AND created_at < ?"
         hall_filter = "WHERE paid_at >= ? AND paid_at < ?"
-        hall_params = [start, end]
 
-    payments_row = db.conn.execute(
-        f"SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions {transactions_filter} AND amount > 0"
-        if transactions_filter
-        else "SELECT COALESCE(SUM(amount), 0) AS topups_sum FROM transactions WHERE amount > 0",
-        tx_params,
-    ).fetchone()
-    hall_row = db.conn.execute(
-        f"SELECT COALESCE(SUM(amount), 0) AS hall_payments_sum FROM hall_payments {hall_filter}"
-        if hall_filter
-        else "SELECT COALESCE(SUM(amount), 0) AS hall_payments_sum FROM hall_payments",
-        hall_params,
-    ).fetchone()
-
-    games_count = int(summary_row["games_count"] or 0) if summary_row else 0
-    unique_players = int(summary_row["unique_players"] or 0) if summary_row else 0
-    avg_interest = (
-        sum(int(row["interested"]) for row in roster_rows) / len(roster_rows)
-        if roster_rows
-        else 0.0
-    )
-    avg_main = (
-        sum(int(row["main_count"]) for row in main_rows) / len(main_rows)
-        if main_rows
-        else 0.0
-    )
-    subscription_uses = int(summary_row["subscription_uses"] or 0) if summary_row else 0
-    single_game_charges = int(summary_row["single_game_charges"] or 0) if summary_row else 0
-    single_game_sum = int(summary_row["single_game_sum"] or 0) if summary_row else 0
-    topups_sum = int(payments_row["topups_sum"] or 0) if payments_row else 0
-    hall_payments_sum = int(hall_row["hall_payments_sum"] or 0) if hall_row else 0
-    fund_balance = read_fund_balance(db.conn)
-    monthly_polls = int(monthly_row["monthly_polls"] or 0) if monthly_row else 0
+    stats = db.conn.execute(_CLOSED_GAME_STATS + game_filter, params).fetchone()
+    games_count = stats["games_count"]
+    monthly_polls = db.conn.execute(
+        f"SELECT COUNT(*) FROM games WHERE kind = 'monthly_subscription' {monthly_filter}",
+        params,
+    ).fetchone()[0]
+    # Возврат за отменённую игру меняет личный баланс, но не пополняет кассу.
+    topups_sum = db.conn.execute(
+        f"""SELECT COALESCE(SUM(amount), 0) FROM transactions
+            WHERE amount > 0 AND refund_poll_id IS NULL {tx_filter}""",
+        params,
+    ).fetchone()[0]
+    hall_payments_sum = db.conn.execute(
+        f"SELECT COALESCE(SUM(amount), 0) FROM hall_payments {hall_filter}", params
+    ).fetchone()[0]
     return Success({
         "games_count": games_count,
-        "unique_players": unique_players,
-        "avg_main": avg_main,
-        "avg_interest": avg_interest,
-        "subscription_uses": subscription_uses,
-        "single_game_charges": single_game_charges,
-        "single_game_sum": single_game_sum,
+        "unique_players": stats["unique_players"],
+        "avg_main": stats["main_count"] / games_count if games_count else 0.0,
+        "avg_interest": stats["interested"] / games_count if games_count else 0.0,
+        "subscription_uses": stats["subscription_uses"],
+        "single_game_charges": stats["single_game_charges"],
+        "single_game_sum": stats["single_game_sum"],
         "topups_sum": topups_sum,
         "hall_payments_sum": hall_payments_sum,
-        "fund_balance": fund_balance,
+        "fund_balance": read_fund_balance(db.conn),
         "monthly_polls": monthly_polls,
     })
 
@@ -1561,85 +1380,35 @@ def get_stats_summary(db: DB, month: str = "") \
 def get_poll_stats(db: DB, poll_template_id: int, month: str = "") \
     -> DBResult[GamePollStats]:
     """Статистика по одному залу."""
-    start, end = _month_bounds(month).value_or((None, None))
+    start, end = _month_bounds(month)
     filter_sql = ""
     params: list[int | str] = [poll_template_id]
     if start and end:
         filter_sql = "AND g.closed_at >= ? AND g.closed_at < ?"
         params.extend([start, end])
-    games = db.conn.execute(
+    last = db.conn.execute(
         f"""
-        SELECT g.poll_id, g.poll_name_snapshot, g.closed_at
+        SELECT g.poll_name_snapshot, g.closed_at
         FROM games g
         WHERE g.kind = 'regular' AND g.status = 'closed'
             AND g.poll_template_id = ? {filter_sql}
-        ORDER BY g.closed_at DESC
-        """,
-        params,
-    ).fetchall()
-    stats_rows = db.conn.execute(
-        f"""
-        SELECT
-            COUNT(DISTINCT g.poll_id) AS games_count,
-            COUNT(DISTINCT gp.player_id) AS unique_players,
-            COUNT(CASE WHEN gp.charge_source = 'subscription' THEN 1 END) AS subscription_uses,
-            COALESCE(SUM(CASE WHEN gp.charge_source = 'single_game' THEN gp.charged_amount ELSE 0 END), 0) AS single_game_sum
-        FROM games g
-        LEFT JOIN game_participants gp ON gp.game_poll_id = g.poll_id
-        WHERE g.kind = 'regular' AND g.status = 'closed'
-            AND g.poll_template_id = ? {filter_sql}
+        ORDER BY g.closed_at DESC LIMIT 1
         """,
         params,
     ).fetchone()
-    avg_interest_rows = db.conn.execute(
-        f"""
-        SELECT g.poll_id, COUNT(gp.player_id) AS interested
-        FROM games g
-        LEFT JOIN game_participants gp ON gp.game_poll_id = g.poll_id
-        WHERE g.kind = 'regular' AND g.status = 'closed'
-            AND g.poll_template_id = ? {filter_sql}
-        GROUP BY g.poll_id
-        """,
-        params,
-    ).fetchall()
-    main_rows = db.conn.execute(
-        f"""
-        SELECT g.poll_id, COUNT(gp.player_id) AS main_count
-        FROM games g
-        LEFT JOIN game_participants gp
-            ON gp.game_poll_id = g.poll_id AND gp.roster_bucket = 'main'
-        WHERE g.kind = 'regular' AND g.status = 'closed'
-            AND g.poll_template_id = ? {filter_sql}
-        GROUP BY g.poll_id
-        """,
-        params,
-    ).fetchall()
-
-    games_count = int(stats_rows["games_count"] or 0) if stats_rows else 0
-    unique_players = int(stats_rows["unique_players"] or 0) if stats_rows else 0
-    avg_main = (
-        sum(int(row["main_count"]) for row in main_rows) / len(main_rows)
-        if main_rows
-        else 0.0
-    )
-    avg_interest = (
-        sum(int(row["interested"]) for row in avg_interest_rows) / len(avg_interest_rows)
-        if avg_interest_rows
-        else 0.0
-    )
-    subscription_uses = int(stats_rows["subscription_uses"] or 0) if stats_rows else 0
-    single_game_sum = int(stats_rows["single_game_sum"] or 0) if stats_rows else 0
-    last_game = games[0]["closed_at"] if games else None
-    poll_name_snapshot = games[0]["poll_name_snapshot"] if games else ""
+    stats = db.conn.execute(
+        _CLOSED_GAME_STATS + f"AND g.poll_template_id = ? {filter_sql}", params
+    ).fetchone()
+    games_count = stats["games_count"]
     return Success({
         "games_count": games_count,
-        "unique_players": unique_players,
-        "avg_main": avg_main,
-        "avg_interest": avg_interest,
-        "subscription_uses": subscription_uses,
-        "single_game_sum": single_game_sum,
-        "last_game": last_game,
-        "poll_name_snapshot": poll_name_snapshot,
+        "unique_players": stats["unique_players"],
+        "avg_main": stats["main_count"] / games_count if games_count else 0.0,
+        "avg_interest": stats["interested"] / games_count if games_count else 0.0,
+        "subscription_uses": stats["subscription_uses"],
+        "single_game_sum": stats["single_game_sum"],
+        "last_game": last["closed_at"] if last else None,
+        "poll_name_snapshot": last["poll_name_snapshot"] if last else "",
     })
 
 @transactional
@@ -1649,7 +1418,7 @@ def get_player_stats(
     month: str = "",
 ) -> DBResult[PlayerStats]:
     """Статистика по игроку."""
-    start, end = _month_bounds(month).value_or((None, None))
+    start, end = _month_bounds(month)
     filter_sql = ""
     params: list[int | str] = [player_id]
     if start and end:
@@ -1659,24 +1428,19 @@ def get_player_stats(
         f"""
         SELECT
             COUNT(*) AS games_total,
-            COUNT(CASE WHEN gp.roster_bucket = 'main' THEN 1 END) AS main_count,
-            COUNT(CASE WHEN gp.roster_bucket = 'reserve' THEN 1 END) AS reserve_count,
-            COUNT(CASE WHEN gp.roster_bucket = 'booked' THEN 1 END) AS booked_count,
-            COUNT(CASE WHEN gp.charge_source = 'subscription' THEN 1 END) AS subscription_games,
-            COUNT(CASE WHEN gp.charge_source = 'single_game' THEN 1 END) AS single_game_count,
-            COALESCE(SUM(CASE WHEN gp.charge_source = 'single_game' THEN gp.charged_amount ELSE 0 END), 0) AS single_game_sum
+            COUNT(*) FILTER (WHERE gp.roster_bucket = 'main') AS main_count,
+            COUNT(*) FILTER (WHERE gp.roster_bucket = 'reserve') AS reserve_count,
+            COUNT(*) FILTER (WHERE gp.roster_bucket = 'booked') AS booked_count,
+            COUNT(*) FILTER (WHERE gp.charge_source = 'subscription') AS subscription_games,
+            COUNT(*) FILTER (WHERE gp.charge_source = 'single_game') AS single_game_count,
+            COALESCE(SUM(gp.charged_amount) FILTER (WHERE gp.charge_source = 'single_game'), 0)
+                AS single_game_sum
         FROM game_participants gp
         JOIN games g ON g.poll_id = gp.game_poll_id
         WHERE gp.player_id = ? AND g.kind = 'regular' AND g.status = 'closed' {filter_sql}
         """,
         params,
     ).fetchone()
-    def build_stats(balance: int) -> Result[PlayerStats, str]:
-        return _stats_from_row(row, balance)
-
-    return flow(
-        _get_player_balance(db, player_id).alt(
-            lambda _: "Баланс игрока не найден"
-        ),
-        bind(build_stats),
-    )
+    # COUNT без GROUP BY возвращает строку и для игрока без участий.
+    # Отсутствие самого игрока определяет запрос баланса, не число игр.
+    return _get_player_balance(db, player_id).map(lambda balance: _stats_from_row(row, balance))

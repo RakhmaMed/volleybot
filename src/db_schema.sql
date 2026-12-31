@@ -3,17 +3,17 @@ CREATE TABLE kv_store (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
+) STRICT;
 
 CREATE TABLE players (
     id INTEGER PRIMARY KEY,
     name TEXT,
     fullname TEXT,
-    ball_donate INTEGER DEFAULT 0,
+    ball_donate INTEGER NOT NULL DEFAULT 0 CHECK (ball_donate IN (0, 1)),
     is_guest INTEGER NOT NULL DEFAULT 0 CHECK (is_guest IN (0, 1)),
-    balance INTEGER DEFAULT 0,
+    balance INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
+) STRICT;
 
 CREATE TABLE poll_templates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,7 +33,7 @@ CREATE TABLE poll_templates (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (open_day IN ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun', '*')),
     CHECK (game_day IN ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun', '*'))
-);
+) STRICT;
 
 CREATE TABLE poll_subscriptions (
     poll_template_id INTEGER NOT NULL,
@@ -41,7 +41,7 @@ CREATE TABLE poll_subscriptions (
     PRIMARY KEY (poll_template_id, user_id),
     FOREIGN KEY (poll_template_id) REFERENCES poll_templates(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES players(id) ON DELETE CASCADE
-);
+) STRICT;
 
 CREATE TABLE transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,7 +56,7 @@ CREATE TABLE transactions (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE CASCADE,
     FOREIGN KEY (poll_template_id) REFERENCES poll_templates(id) ON DELETE SET NULL
-);
+) STRICT;
 
 CREATE TABLE hall_payments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,7 +66,7 @@ CREATE TABLE hall_payments (
     paid_at TEXT DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (poll_template_id) REFERENCES poll_templates(id) ON DELETE CASCADE,
     UNIQUE(poll_template_id, month)
-);
+) STRICT;
 
 CREATE TABLE games (
     poll_id TEXT PRIMARY KEY,
@@ -83,8 +83,8 @@ CREATE TABLE games (
     closed_at TEXT,
     game_date TEXT,
     place_snapshot TEXT,
-    cost_snapshot INTEGER NOT NULL DEFAULT 0,
-    cost_per_game_snapshot INTEGER NOT NULL DEFAULT 0,
+    cost_snapshot INTEGER NOT NULL DEFAULT 0 CHECK (cost_snapshot >= 0),
+    cost_per_game_snapshot INTEGER NOT NULL DEFAULT 0 CHECK (cost_per_game_snapshot >= 0),
     options_json TEXT NOT NULL DEFAULT '[]',
     option_poll_names_json TEXT NOT NULL DEFAULT '[]',
     target_month_snapshot TEXT,
@@ -92,15 +92,15 @@ CREATE TABLE games (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (poll_template_id) REFERENCES poll_templates(id) ON DELETE SET NULL
-);
+) STRICT;
 
 CREATE TABLE game_participants (
     game_poll_id TEXT NOT NULL,
     player_id INTEGER NOT NULL,
     roster_bucket TEXT NOT NULL CHECK (roster_bucket IN ('main', 'reserve', 'booked')),
     sort_order INTEGER NOT NULL,
-    is_subscriber INTEGER NOT NULL DEFAULT 0,
-    is_guest INTEGER NOT NULL DEFAULT 0,
+    is_subscriber INTEGER NOT NULL DEFAULT 0 CHECK (is_subscriber IN (0, 1)),
+    is_guest INTEGER NOT NULL DEFAULT 0 CHECK (is_guest IN (0, 1)),
     guest_free_reason TEXT NOT NULL DEFAULT 'none'
         CHECK (guest_free_reason IN ('first_games', 'fill_min_players', 'none')),
     charged_amount INTEGER NOT NULL DEFAULT 0,
@@ -112,7 +112,7 @@ CREATE TABLE game_participants (
     PRIMARY KEY (game_poll_id, player_id),
     FOREIGN KEY (game_poll_id) REFERENCES games(poll_id) ON DELETE CASCADE,
     FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE CASCADE
-);
+) STRICT;
 
 CREATE TABLE monthly_poll_votes (
     game_poll_id TEXT NOT NULL,
@@ -122,13 +122,13 @@ CREATE TABLE monthly_poll_votes (
     PRIMARY KEY (game_poll_id, player_id),
     FOREIGN KEY (game_poll_id) REFERENCES games(poll_id) ON DELETE CASCADE,
     FOREIGN KEY (player_id) REFERENCES players(id) ON DELETE CASCADE
-);
+) STRICT;
 
 CREATE TABLE game_skips (
     game_date TEXT NOT NULL,
     poll_template_id INTEGER REFERENCES poll_templates(id) ON DELETE CASCADE,
     UNIQUE(game_date, poll_template_id)
-);
+) STRICT;
 
 CREATE UNIQUE INDEX idx_game_skips_global
 ON game_skips(game_date) WHERE poll_template_id IS NULL;

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .db_fund import FUND_BALANCE_KEY, read_fund_balance
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 APPLICATION_ID = 0x56424F54  # VBOT: одной версии недостаточно для опознания файла.
 _SCHEMA_FILE = Path(__file__).with_suffix(".sql")
 
@@ -296,10 +296,16 @@ def prepare_database(source: str | Path, destination: str | Path) -> None:
     with _new_database(destination) as conn:
         conn.execute("ATTACH DATABASE ? AS legacy", (uri,))
         version = conn.execute("PRAGMA legacy.user_version").fetchone()[0]
-        if version not in (8, 9, 10):
+        if version not in (8, 9, 10, 11):
             raise sqlite3.DatabaseError(
                 f"Неподдерживаемая исходная версия БД: {version}"
             )
+        if version >= 11:
+            app_id = conn.execute("PRAGMA legacy.application_id").fetchone()[0]
+            if app_id != APPLICATION_ID:
+                raise sqlite3.DatabaseError(
+                    f"{source}: ожидается БД VolleyBot, получено application_id={app_id}"
+                )
         plan = _check_tables(conn, "legacy", version)
         for table, fields in plan.items():
             conn.execute(

@@ -116,10 +116,10 @@ def _seed_test_data() -> None:
             "      id=%s | %s | cost=%s₽ | cost_per_game=%s₽ | monthly≈%s₽ | subs=%s",
             template["id"],
             template["name"],
-            template.get("cost", 0),
-            template.get("cost_per_game", 0),
-            int(template.get("cost_per_game", 0) or 0) * 4,
-            template.get("subs", []),
+            template["cost"],
+            template["cost_per_game"],
+            template["cost_per_game"] * 4,
+            template["subs"],
         )
 
 

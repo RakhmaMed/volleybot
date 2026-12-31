@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from asyncio import Task
 from datetime import UTC, date, datetime
 from typing import Any
@@ -60,14 +61,19 @@ from ..db import (
 )
 from ..poll import PollData, PollRoster, VoterInfo, build_regular_poll_roster
 from ..types import (
+    GameSkips,
     HallBreakdown,
+    HallNamesByPlayer,
+    MonthlyVotes,
     PollCreationSpec,
     PollTemplate,
     SubscriberCharge,
     SubscriptionResult,
+    VotersByHallName,
 )
 from ..utils import (
     call_with_network_retry,
+    enabled_paid_polls,
     escape_html,
     format_player_link,
     get_next_month_str,
@@ -101,6 +107,22 @@ PLAYERS_LIST_UPDATE_DELAY_SECONDS = 5  # Задержка перед обнов�
 GUEST_FREE_FIRST_GAMES = 4
 
 
+def _group_monthly_votes(
+    votes: MonthlyVotes, option_poll_names: list[str | None]
+) -> VotersByHallName:
+    """Сопоставляет выборы со снимком вариантов именно этого опроса."""
+    by_poll: VotersByHallName = {}
+    for player_id, indexes in votes.items():
+        for index in indexes:
+            if type(index) is not int or not 0 <= index < len(option_poll_names):
+                raise ValueError(f"Неизвестный вариант ответа игрока {player_id}")
+            name = option_poll_names[index]
+            # "Смотреть результат" — корректный ответ, но не подписка.
+            if name is not None:
+                by_poll.setdefault(name, set()).add(player_id)
+    return by_poll
+
+
 def _subscription_price_weight(hall_count: int) -> float:
     """Возвращает вес подписчика в расчёте цены для выбранного числа залов."""
     if hall_count <= 1:
@@ -114,21 +136,13 @@ def _round_subscription_price(value: float) -> int:
     return round(value / 10) * 10
 
 
-def _enabled_paid_polls() -> list[PollTemplate]:
-    return [
-        p
-        for p in get_poll_templates()
-        if int(p.get("cost", 0) or 0) > 0 and int(p.get("enabled", 1) or 0) == 1
-    ]
-
-
 def calculate_subscription(
     paid_polls: list[PollTemplate],
-    votes_by_poll: dict[str, set[int]],
+    votes_by_poll: VotersByHallName,
     target_month: str | None = None,
     fund_balance: int = 0,
     single_game_income_stats: dict[str, Any] | None = None,
-    game_skips: list[tuple[str, int | None]] | None = None,
+    game_skips: GameSkips | None = None,
 ) -> SubscriptionResult:
     """
     Бюджетный расчёт стоимости абонемента без побочных эффектов.
@@ -156,9 +170,9 @@ def calculate_subscription(
     paid_poll_rows: list[HallBreakdown] = []
 
     for template in paid_polls:
-        name = str(template.get("name", ""))
+        name = template["name"]
         poll_template_id = template["id"]
-        cost_per_game = int(template.get("cost_per_game", 0) or 0)
+        cost_per_game = template["cost_per_game"]
         games_in_month, skipped_dates = monthly_game_schedule(
             template, target_month, game_skips or []
         )
@@ -185,7 +199,7 @@ def calculate_subscription(
     total_rent = sum(h.monthly_rent for h in paid_poll_rows)
 
     # --- 2. Классифицируем подписчиков по количеству выбранных залов ---
-    user_halls: dict[int, list[str]] = {}
+    user_halls: HallNamesByPlayer = {}
     for hall in paid_poll_rows:
         for uid in votes_by_poll.get(hall.name, set()):
             user_halls.setdefault(uid, []).append(hall.name)
@@ -435,19 +449,17 @@ class PollService:
         moscow_tz: ZoneInfo,
     ) -> str:
         """Форматирует подпись опции месячного опроса."""
-        name = str(template.get("name", ""))
-        game_hour_utc = int(template.get("game_hour_utc", 0) or 0)
-        game_minute_utc = int(template.get("game_minute_utc", 0) or 0)
+        name = template["name"]
+        game_hour_utc = template["game_hour_utc"]
+        game_minute_utc = template["game_minute_utc"]
         dt_utc = datetime(2000, 1, 1, game_hour_utc, game_minute_utc, tzinfo=utc_tz)
         dt_moscow = dt_utc.astimezone(moscow_tz)
         return f"{name} — {dt_moscow.strftime('%H:%M')} МСК"
 
     def build_regular_poll_spec(self, poll_template_id: int) -> PollCreationSpec | None:
         """Собирает spec обычного опроса из актуальных данных БД."""
-        poll_templates = get_poll_templates()
         template = next(
-            (p for p in poll_templates if int(p.get("id", 0) or 0) == poll_template_id),
-            None,
+            (p for p in get_poll_templates() if p["id"] == poll_template_id), None
         )
         if template is None:
             logging.warning(
@@ -455,7 +467,7 @@ class PollService:
                 poll_template_id,
             )
             return None
-        if int(template.get("enabled", 1) or 0) != 1:
+        if template["enabled"] != 1:
             logging.info(
                 "⏸️ Шаблон опроса %s выключен, плановое открытие пропущено",
                 poll_template_id,
@@ -464,17 +476,17 @@ class PollService:
 
         return PollCreationSpec(
             kind="regular",
-            poll_name=str(template.get("name") or ""),
-            question=str(template.get("message") or ""),
+            poll_name=template["name"],
+            question=template["message"],
             options=tuple(POLL_OPTIONS),
             allows_multiple_answers=False,
-            subs=tuple(int(user_id) for user_id in template.get("subs", []) or []),
+            subs=tuple(template["subs"]),
             option_poll_names=(),
             poll_template_id=poll_template_id,
             game_date=next_game_moscow(template, datetime.now(UTC)).date().isoformat(),
-            place_snapshot=str(template.get("place") or ""),
-            cost_snapshot=int(template.get("cost", 0) or 0),
-            cost_per_game_snapshot=int(template.get("cost_per_game", 0) or 0),
+            place_snapshot=template["place"] or "",
+            cost_snapshot=template["cost"],
+            cost_per_game_snapshot=template["cost_per_game"],
             target_month_snapshot=None,
         )
 
@@ -494,7 +506,7 @@ class PollService:
         skips = get_game_skips()
         paid_polls = [
             p
-            for p in _enabled_paid_polls()
+            for p in enabled_paid_polls(get_poll_templates())
             if monthly_game_schedule(p, target_month_snapshot, skips)[0] > 0
         ]
         if not paid_polls:
@@ -506,9 +518,7 @@ class PollService:
             self._format_monthly_option(poll, utc_tz=utc_tz, moscow_tz=moscow_tz)
             for poll in paid_polls
         ) + ("Смотреть результат",)
-        option_poll_names = tuple(
-            str(poll.get("name") or "") for poll in paid_polls
-        ) + (None,)
+        option_poll_names = tuple(poll["name"] for poll in paid_polls) + (None,)
 
         return PollCreationSpec(
             kind="monthly_subscription",
@@ -602,11 +612,7 @@ class PollService:
         successful = 0
         failed = 0
         stored_games = {row["poll_id"]: row for row in get_open_games()}
-        templates_by_id = {
-            int(template["id"]): template
-            for template in get_poll_templates()
-            if "id" in template
-        }
+        templates_by_id = {p["id"]: p for p in get_poll_templates()}
         if stored_games:
             for poll_id, row in stored_games.items():
                 try:
@@ -617,10 +623,8 @@ class PollService:
                     )
                     template_subs = []
                     template_id = row.get("poll_template_id")
-                    if template_id is not None and int(template_id) in templates_by_id:
-                        template_subs = list(
-                            templates_by_id[int(template_id)].get("subs", [])
-                        )
+                    if template_id in templates_by_id:
+                        template_subs = templates_by_id[template_id]["subs"]
                     poll_kind = str(row.get("kind") or "regular")
                     restored_subs = list(fallback.get("subs", template_subs))
                     if poll_kind == "regular":
@@ -678,8 +682,10 @@ class PollService:
                             str(value) if value is not None else None
                             for value in option_poll_names
                         ],
-                        monthly_votes=load_monthly_votes(poll_id)
-                        or fallback.get("monthly_votes", {}),
+                        monthly_votes=(
+                            load_monthly_votes(poll_id) or fallback.get("monthly_votes", {})
+                            if poll_kind == "monthly_subscription" else {}
+                        ),
                         target_month=(
                             str(row.get("target_month_snapshot"))
                             if row.get("target_month_snapshot")
@@ -694,7 +700,7 @@ class PollService:
                     self._update_tasks[poll_id] = None
                     successful += 1
                     logging.debug(f"  Восстановлен опрос из games {poll_id}")
-                except (TypeError, KeyError, ValueError):
+                except (TypeError, KeyError, ValueError, sqlite3.Error):
                     failed += 1
                     logging.exception(
                         f"❌ Не удалось восстановить состояние игры {poll_id} из таблицы games"
@@ -929,9 +935,9 @@ class PollService:
     def _get_single_game_cost(poll_name: str) -> int:
         poll_templates = get_poll_templates()
         poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
-        if not poll_config:
+        if poll_config is None:
             return 0
-        return int(poll_config.get("cost", 0) or 0)
+        return poll_config["cost"]
 
     @staticmethod
     def _format_charge_summary(charge_rows: list[dict[str, Any]], cost: int) -> str:
@@ -1426,9 +1432,9 @@ class PollService:
             notes.append(f"⚠️ {name}: сообщите игрокам об отмене вручную.")
         return notes
 
-    async def close_poll(self, bot: Bot, poll_id: str) -> None:
+    async def close_poll(self, bot: Bot, poll_id: str) -> bool:
         """
-        Закрыть активный опрос и опубликовать финальный список.
+        Закрыть активный опрос. False означает, что финализация не выполнена.
 
         Args:
             bot: Экземпляр бота
@@ -1441,11 +1447,11 @@ class PollService:
             game = get_game(poll_id)
             if game is None or str(game.get("status")) != "open":
                 logging.info(f"⚠️ Нет активного опроса для закрытия poll_id={poll_id}")
-                return
+                return False
             logging.warning(
                 f"⚠️ Игра poll_id={poll_id} есть в БД, но отсутствует в памяти. Закрытие пропущено."
             )
-            return
+            return False
 
         poll_name = data.poll_name_snapshot or poll_id
         logging.debug(f"Закрываем опрос: poll_id={poll_id}, chat_id={data.chat_id}")
@@ -1457,21 +1463,22 @@ class PollService:
         create_backup(backup_reason)
 
         if await self._cancel_if_skipped(bot, data):
-            return
+            return False
         await self._stop_telegram_poll(bot, data.chat_id, data.poll_msg_id)
         # Пока Telegram отвечал, /cancel_game мог убрать опрос из активных.
         if self.get_poll_data(poll_id) is not data or data.status != "open":
-            return
+            return False
 
         if data.kind == "monthly_subscription":
-            await self._close_monthly_subscription_poll(bot, poll_id, poll_name, data)
+            if not await self._close_monthly_subscription_poll(bot, poll_id, poll_name, data):
+                return False
             logging.debug(f"Очистка данных опроса {poll_id}...")
             self.delete_poll(poll_id)
             self.persist_state()
             logging.info(
                 f"✅ Опрос '{poll_name}' (poll_id={poll_id}) успешно закрыт, данные очищены"
             )
-            return
+            return True
 
         roster = self._build_regular_roster(data)
         # С этого момента нельзя обещать отмену: до отправки отчёта уже проходят списания.
@@ -1585,29 +1592,26 @@ class PollService:
             f"✅ Опрос '{poll_name}' (poll_id={poll_id}) успешно закрыт, данные очищены"
         )
 
+        return True
+
     async def _close_monthly_subscription_poll(
         self, bot: Bot, poll_id: str, poll_name: str, data: PollData
-    ) -> None:
+    ) -> bool:
         """Закрыть месячный опрос, записать подписчиков и рассчитать стоимость абонемента."""
-        persisted_votes = load_monthly_votes(poll_id)
-        if persisted_votes:
-            data.monthly_votes = persisted_votes
-        option_poll_names = data.option_poll_names
-        votes_by_poll: dict[str, set[int]] = {}
-        for user_id, option_ids in data.monthly_votes.items():
-            for option_id in option_ids:
-                if option_id < 0 or option_id >= len(option_poll_names):
-                    continue
-                poll_target = option_poll_names[option_id]
-                if poll_target is None:
-                    continue
-                if poll_target not in votes_by_poll:
-                    votes_by_poll[poll_target] = set()
-                votes_by_poll[poll_target].add(user_id)
-
-        offered_names = {name for name in option_poll_names if name is not None}
+        try:
+            # Старый poll_state допустим только при успешном чтении пустой таблицы.
+            # При ошибке оставляем опрос для повторной обработки после сверки.
+            votes = load_monthly_votes(poll_id) or data.monthly_votes
+            votes_by_poll = _group_monthly_votes(votes, data.option_poll_names)
+        except (ValueError, sqlite3.Error):
+            logger.exception("Ошибка чтения голосов %s: расчёт абонемента остановлен", poll_id)
+            return False
+        data.monthly_votes = votes
+        offered_names = {name for name in data.option_poll_names if name is not None}
         paid_polls = [
-            p for p in _enabled_paid_polls() if p.get("name") in offered_names
+            p
+            for p in enabled_paid_polls(get_poll_templates())
+            if p["name"] in offered_names
         ]
         # --- Расчёт стоимости абонемента ---
         total_voters = len(data.monthly_votes)
@@ -1723,6 +1727,7 @@ class PollService:
             closed_at=datetime.now(UTC).isoformat(),
             final_message_id=final_message_id,
         )
+        return True
 
     @staticmethod
     def _resolve_target_month(data: PollData) -> str:
@@ -1940,16 +1945,14 @@ class PollService:
         poll_templates = get_poll_templates()
         poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
 
-        if not poll_config:
+        if poll_config is None:
             logging.warning(
                 f"⚠️ Конфигурация опроса '{poll_name}' не найдена, списание пропущено"
             )
             return []
 
-        cost = poll_config.get("cost", 0)
-
-        # Если стоимость 0 или не указана, ничего не делаем
-        if cost <= 0:
+        cost = poll_config["cost"]
+        if cost == 0:
             logging.info(
                 f"ℹ️ Опрос '{poll_name}' бесплатный (cost={cost}), списание не требуется"
             )
@@ -2071,7 +2074,7 @@ class PollService:
                 entry.player_id,
                 -cost,
                 description,
-                poll_template_id=int(poll_config["id"]),
+                poll_template_id=poll_config["id"],
                 poll_name_snapshot=poll_name,
             )
 

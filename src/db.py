@@ -14,6 +14,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from returns.result import Failure, Success
+
 from .db_fund import (
     FUND_BALANCE_KEY,
     FundBalanceError,
@@ -22,7 +24,14 @@ from .db_fund import (
 )
 from .db_schema import SCHEMA_VERSION as SCHEMA_VERSION
 from .db_schema import open_existing
-from .types import GameRefund, PollTemplate
+from .db_votes import read_monthly_votes, valid_option_ids
+from .types import (
+    GameRefund,
+    GameSkips,
+    MonthlyVotes,
+    PollTemplate,
+    SubscribersByTemplateId,
+)
 from .utils import next_game_moscow, normalize_telegram_username
 
 # Ключи хранения в kv_store
@@ -475,7 +484,7 @@ def remove_game_skip(game_date: str, hall_id: int | None = None) -> bool:
         return cursor.rowcount > 0
 
 
-def get_game_skips() -> list[tuple[str, int | None]]:
+def get_game_skips() -> GameSkips:
     """Возвращает исключения по дате и ID зала, сначала общие для каждой даты."""
     with _connect() as conn:
         return conn.execute(
@@ -494,7 +503,7 @@ def get_poll_templates() -> list[PollTemplate]:
             template_rows = conn.execute(
                 "SELECT * FROM poll_templates ORDER BY id"
             ).fetchall()
-            subs_by_template: dict[int, list[int]] = defaultdict(list)
+            subs_by_template: SubscribersByTemplateId = defaultdict(list)
             sub_rows = conn.execute(
                 "SELECT poll_template_id, user_id FROM poll_subscriptions"
             ).fetchall()
@@ -920,7 +929,7 @@ def get_unpaid_halls(month: str) -> list[PollTemplate]:
                 """,
                 (month,),
             ).fetchall()
-            subs_by_template: dict[int, list[int]] = defaultdict(list)
+            subs_by_template: SubscribersByTemplateId = defaultdict(list)
             sub_rows = conn.execute(
                 "SELECT poll_template_id, user_id FROM poll_subscriptions"
             ).fetchall()
@@ -1219,6 +1228,8 @@ def close_game(
 
 def save_monthly_vote(game_poll_id: str, player_id: int, option_ids: list[int]) -> None:
     """Сохраняет выбор пользователя в месячном голосовании."""
+    if not valid_option_ids(option_ids):
+        raise ValueError(f"Некорректные варианты ответа игрока {player_id}")
     try:
         with _connect() as conn:
             conn.execute(
@@ -1238,33 +1249,17 @@ def save_monthly_vote(game_poll_id: str, player_id: int, option_ids: list[int]) 
         )
 
 
-def load_monthly_votes(game_poll_id: str) -> dict[int, list[int]]:
-    """Возвращает сохранённые голоса месячного опроса."""
-    try:
-        with _connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT player_id, option_ids_json
-                FROM monthly_poll_votes
-                WHERE game_poll_id = ?
-                """,
-                (game_poll_id,),
-            ).fetchall()
-        result: dict[int, list[int]] = {}
-        for player_id, option_ids_json in rows:
-            try:
-                loaded = json.loads(option_ids_json)
-            except (TypeError, ValueError):
-                loaded = []
-            result[int(player_id)] = [
-                int(value) for value in loaded if isinstance(value, int)
-            ]
-        return result
-    except sqlite3.Error:
-        logging.exception(
-            f"❌ Ошибка при загрузке monthly votes game_poll_id={game_poll_id}"
-        )
-        return {}
+def load_monthly_votes(game_poll_id: str) -> MonthlyVotes:
+    """Пустой выбор допустим, повреждение или отказ чтения — не пустой выбор."""
+    with _connect() as conn:
+        result = read_monthly_votes(conn, game_poll_id)
+    match result:
+        case Success(votes):
+            return votes
+        case Failure(error):
+            raise ValueError(f"{game_poll_id}: {error.detail}")
+        case _:
+            raise TypeError(f"Неизвестный результат чтения голосов: {type(result).__name__}")
 
 
 def get_game(poll_id: str) -> dict[str, Any] | None:
