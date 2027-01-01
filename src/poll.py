@@ -11,7 +11,7 @@ from . import db2
 from .config import MAX_PLAYERS, RESERVE_PLAYERS
 from .db2 import DB
 from .services.state import require_state
-from .types import DBResult, MonthlyVotes, NotFound, Player, PlayerId
+from .types import DBResult, MonthlyVotes, NotFound, Player, PlayerId, RosterBucket
 from .utils import normalize_telegram_username
 
 SUBSCRIPTION_PRIORITY_WINDOW_HOURS = 14
@@ -48,7 +48,7 @@ class PollRosterEntry(BaseModel):
     guest_free_reason: str = Field(
         default="none", description="Причина бесплатного гостевого участия"
     )
-    roster_bucket: str = Field(
+    roster_bucket: RosterBucket = Field(
         default="booked", description="main, reserve или booked"
     )
     sort_order: int = Field(default=0, description="Порядок в итоговом составе")
@@ -317,7 +317,7 @@ def _build_roster(
 
     entries: list[PollRosterEntry] = []
 
-    def bucket_for_index(index: int) -> str:
+    def bucket_for_index(index: int) -> RosterBucket:
         if index <= max_players:
             return "main"
         if index <= max_players + reserve_players:

@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from returns.result import Failure, Success
@@ -186,6 +187,60 @@ def test_restore_open_polls_and_roster(
     assert roster.entries[0].rendered_name == "⭐️🏐 Карина (@karina)"
     assert roster.entries[-1].is_guest
 
+
+async def test_close_restored_regular_poll_once(
+    test_db: db2.DB,
+    restored_polls: PollService,
+    mock_bot: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    baseline_version: int,
+) -> None:
+    # В кэше подписчиком ошибочно была Алиса. Одинаковый состав на v9 и v10
+    # должен списать с неё и резервного Бориса, не затронув абонемент Карины,
+    # её прежний возврат и гостя в ожидании.
+    monkeypatch.setattr(poll, "MAX_PLAYERS", 2)
+    monkeypatch.setattr(poll, "RESERVE_PLAYERS", 1)
+    mock_bot.send_message.return_value.message_id = 33
+    assert await restored_polls.close_poll(mock_bot, "fri-31") is True
+    assert balances(test_db) == {
+        1001: -450,
+        1002: -300,
+        1003: 106 if baseline_version == 10 else 0,
+        1004: 0,
+    }
+    assert db2.get_fund_balance(test_db) == Success(2500)
+    rows = test_db.conn.execute("""
+        SELECT player_id, roster_bucket, charge_source, charged_amount
+        FROM game_participants WHERE game_poll_id = 'fri-31' ORDER BY sort_order
+    """)
+    assert [tuple(row) for row in rows] == [
+        (1003, "main", "subscription", 0),
+        (1001, "main", "single_game", 150),
+        (1002, "reserve", "single_game", 150),
+        (1004, "booked", "none", 0),
+    ]
+    # При рестарте остаются только февральские голоса. Повтор старой задачи
+    # не имеет права ни списывать снова, ни публиковать ещё один список.
+    restarted = PollService(test_db)
+    restarted.load_persisted_state()
+    assert list(restarted.get_all_polls()) == ["feb"]
+    assert restarted.get_all_polls()["feb"].monthly_votes == {
+        1001: [0],
+        1002: [2],
+        1003: [0, 1],
+    }
+    mock_bot.reset_mock()
+    assert await restarted.close_poll(mock_bot, "fri-31") is False
+    mock_bot.stop_poll.assert_not_awaited()
+    mock_bot.send_message.assert_not_awaited()
+    charges = test_db.conn.execute("""
+        SELECT player_id, amount, poll_template_id, poll_name_snapshot
+        FROM transactions WHERE id > 15 ORDER BY id
+    """)
+    assert [tuple(row) for row in charges] == [
+        (1001, -150, 3, "Пятница"),
+        (1002, -150, 3, "Пятница"),
+    ]
 
 
 def test_pay_and_restore_have_different_effects_on_fund(test_db: db2.DB) -> None:

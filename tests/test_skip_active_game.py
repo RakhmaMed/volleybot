@@ -209,7 +209,7 @@ async def test_scheduled_close_honours_saved_skip_after_restart(
         await create_close_poll_job(
             bot, service, poll_template_id=hall_id, db=test_db
         )()
-    charge.assert_not_awaited()
+    charge.assert_not_called()
     assert db.get_game(test_db, "Академия")["status"] == "cancelled"
 
 
@@ -253,6 +253,6 @@ async def test_skip_during_telegram_stop_prevents_charge(
     bot.stop_poll.side_effect = stop
     with patch.object(service, "_process_payment_deduction") as charge:
         await service.close_poll(bot, "Академия")
-    charge.assert_not_awaited()
+    charge.assert_not_called()
     assert db.get_game(test_db, "Академия")["status"] == "cancelled"
     bot.send_message.assert_awaited_once()

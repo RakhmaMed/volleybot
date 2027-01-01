@@ -46,9 +46,11 @@ from .types import (
     Player,
     PlayerId,
     PlayerStats,
+    PollState,
     PollTemplate,
     PollTemplateId,
     PollTemplateInput,
+    ScheduledGame,
     SingleGameIncomeRow,
     SingleGameIncomeStats,
     StorageFailure,
@@ -341,6 +343,10 @@ def deserialize_json(value: str) -> JsonValue:
 
 @transactional
 def save_state(db: DB, key: str, value: object) -> DBResult[None]:
+    return _save_state(db, key, value)
+
+
+def _save_state(db: DB, key: str, value: object) -> DBResult[None]:
     if key == FUND_BALANCE_KEY:
         return Failure(
             InvariantViolation("Нельзя перезаписать fund_balance через save_state")
@@ -994,7 +1000,26 @@ def update_player_and_transaction_atomic(
     subscription_json: str | None = None,
 ) -> DBResult[None]:
     """Восстановление баланса или списание за абонемент без изменения кассы."""
-    snapshot = _subscription_json(subscription_json)
+    return _update_player_and_transaction(
+        db,
+        player_id,
+        amount,
+        description,
+        poll_template_id,
+        poll_name_snapshot,
+        _subscription_json(subscription_json),
+    )
+
+
+def _update_player_and_transaction(
+    db: DB,
+    player_id: PlayerId,
+    amount: int,
+    description: str,
+    poll_template_id: PollTemplateId | None,
+    poll_name_snapshot: str | None,
+    subscription_json: str | None = None,
+) -> DBResult[None]:
     return _update_player_balance(db, player_id, amount).bind(
         lambda _: _insert_transaction(
             db,
@@ -1003,7 +1028,7 @@ def update_player_and_transaction_atomic(
             description=description,
             poll_template_id=poll_template_id,
             poll_name_snapshot=poll_name_snapshot,
-            subscription_json=snapshot,
+            subscription_json=subscription_json,
         )
     )
 
@@ -1119,6 +1144,7 @@ def create_game(
     info_message_id: int | None = None,
     final_message_id: int | None = None,
     last_info_text: str = "⏳ Идёт сбор голосов...",
+    poll_state: PollState | None = None,
 ) -> DBResult[None]:
     """Создаёт или обновляет запись игры/голосования."""
     db.conn.execute(
@@ -1173,7 +1199,9 @@ def create_game(
             last_info_text,
         ),
     )
-    db.logger.info(f"✅ Запись игры создана/обновлена: poll_id={poll_id}")
+    # После перезапуска игра и её кэш должны быть видны вместе.
+    if poll_state is not None:
+        return _save_state(db, POLL_STATE_KEY, poll_state)
     return Success(None)
 
 
@@ -1201,7 +1229,9 @@ def update_game_info_message(
     return Success(None)
 
 @transactional
-def update_game_last_info_text(db: DB, poll_id: str, text: str) -> DBResult[None]:
+def update_game_last_info_text(
+    db: DB, poll_id: str, text: str, *, poll_state: PollState | None = None
+) -> DBResult[None]:
     """Обновляет последний отправленный текст промежуточного сообщения."""
     cursor = db.conn.execute(
         """
@@ -1213,6 +1243,8 @@ def update_game_last_info_text(db: DB, poll_id: str, text: str) -> DBResult[None
     )
     if cursor.rowcount == 0:
         return Failure(NotFound(entity="game", key=poll_id))
+    if poll_state is not None:
+        return _save_state(db, POLL_STATE_KEY, poll_state)
     return Success(None)
 
 
@@ -1226,6 +1258,14 @@ def close_game(
     final_message_id: int | None = None,
 ) -> DBResult[None]:
     """Закрывает игру в БД."""
+    return _close_game(db, poll_id, status, closed_at, final_message_id)
+
+
+def _close_game(
+    db: DB, poll_id: str, status: str, closed_at: str, final_message_id: int | None
+) -> DBResult[None]:
+    # Итоговое сообщение приходит после списания. Запись его ID не должна
+    # вернуть в статистику игру, которую уже успели отменить.
     cursor = db.conn.execute(
         """
         UPDATE games
@@ -1233,12 +1273,22 @@ def close_game(
             closed_at = ?,
             final_message_id = COALESCE(?, final_message_id),
             updated_at = CURRENT_TIMESTAMP
-        WHERE poll_id = ?
+        WHERE poll_id = ? AND (status = 'open' OR (status = 'closed' AND ? = 'closed'))
         """,
-        (status, closed_at, final_message_id, _poll_id(poll_id)),
+        (status, closed_at, final_message_id, _poll_id(poll_id), status),
     )
     if cursor.rowcount == 0:
-        return Failure(NotFound(entity="game", key=poll_id))
+        match get_game(db, poll_id):
+            case Failure(error):
+                return Failure(error)
+            case Success(game):
+                return Failure(
+                    InvariantViolation(
+                        f"Нельзя изменить статус игры {poll_id} с {game['status']} на {status}"
+                    )
+                )
+            case _:
+                raise TypeError("get_game не вернула DBResult")
     return Success(None)
 
 
@@ -1337,7 +1387,7 @@ def _legacy_game_date(row: sqlite3.Row) -> str:
 @query
 def get_regular_games_for_date(
     db: DB, game_date: str, hall_id: PollTemplateId | None = None
-) -> DBResult[list[GameInfo]]:
+) -> DBResult[list[ScheduledGame]]:
     """Ищет открытые и закрытые обычные игры на московскую дату."""
     _check_game_date_and_hall(game_date, hall_id)
     # Сохранённая дата не зависит от изменения или удаления шаблона. Для
@@ -1357,13 +1407,19 @@ def get_regular_games_for_date(
         """,
         (game_date, hall_id),
     )
-    games: list[GameInfo] = []
+    games: list[ScheduledGame] = []
     for row in rows:
         game = _make_game_info(row)
         if game["game_date"] is None:
             game["game_date"] = _legacy_game_date(row)
         if game["game_date"] == game_date:
-            games.append(game)
+            games.append(
+                ScheduledGame(
+                    **game,
+                    game_hour_utc=row["game_hour_utc"],
+                    game_minute_utc=row["game_minute_utc"],
+                )
+            )
     return Success(games)
 
 
@@ -1598,6 +1654,12 @@ def save_game_participants(
     db: DB, game_poll_id: str, participants: list[GameParticipant]
 ) -> DBResult[None]:
     """Сохраняет состав и финансовый итог игры."""
+    return _save_game_participants(db, game_poll_id, participants)
+
+
+def _save_game_participants(
+    db: DB, game_poll_id: str, participants: list[GameParticipant]
+) -> DBResult[None]:
     db.conn.execute(
         "DELETE FROM game_participants WHERE game_poll_id = ?", (_poll_id(game_poll_id),)
     )
@@ -1625,6 +1687,71 @@ def save_game_participants(
             ),
         )
     return Success(None)
+
+
+@transactional
+def finalize_regular_game(
+    db: DB,
+    poll_id: str,
+    *,
+    closed_at: str,
+    poll_template_id: PollTemplateId | None,
+    poll_name: str,
+    description: str,
+    participants: list[GameParticipant],
+    poll_state: PollState,
+) -> DBResult[None]:
+    """Фиксирует все разовые списания, состав и закрытие одной игры."""
+    match get_game(db, poll_id):
+        case Failure(error):
+            return Failure(error)
+        case Success({"kind": "regular", "status": "open"}):
+            pass
+        case Success(_):
+            return Failure(InvariantViolation(f"Нет открытой обычной игры {poll_id}"))
+        case _:
+            raise TypeError("get_game не вернула DBResult")
+
+    for row in participants:
+        if row.get("charge_source") != "single_game":
+            continue
+        player_id = row["player_id"]
+        amount = _integer(row.get("charged_amount"), "game_participants.charged_amount")
+        # Отчёт и история должны относиться к тому же остатку, от которого
+        # рассчитано списание. При изменении счёта откатываем всю игру.
+        match _get_player_balance(db, player_id):
+            case Failure(error):
+                return Failure(error)
+            case Success(balance):
+                if (
+                    amount <= 0
+                    or balance != row.get("balance_before")
+                    or balance - amount != row.get("balance_after")
+                ):
+                    return Failure(
+                        InvariantViolation(
+                            f"Неверное списание для игрока {player_id} в игре {poll_id}"
+                        )
+                    )
+            case _:
+                raise TypeError("_get_player_balance не вернула DBResult")
+        match _update_player_and_transaction(
+            db, player_id, -amount, description, poll_template_id, poll_name
+        ):
+            case Failure(error):
+                return Failure(error)
+            case Success(None):
+                continue
+            case _:
+                raise TypeError(
+                    "_update_player_and_transaction должна вернуть DBResult[None]"
+                )
+
+    return (
+        _save_game_participants(db, poll_id, participants)
+        .bind(lambda _: _close_game(db, poll_id, "closed", closed_at, None))
+        .bind(lambda _: _save_state(db, POLL_STATE_KEY, poll_state))
+    )
 
 
 @query

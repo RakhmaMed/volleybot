@@ -21,7 +21,7 @@ from src.scheduler import (
     setup_scheduler,
 )
 from src.services import BotStateService, PollService
-from src.types import PollTemplate
+from src.types import PollOpenResult, PollTemplate
 from tests.poll_templates import make_poll_template
 
 
@@ -86,7 +86,9 @@ class TestCreatePollJob:
         bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
         poll_service = PollService(test_db)
 
-        poll_service.open_regular_poll = AsyncMock(return_value=-1001234567890)
+        poll_service.open_regular_poll = AsyncMock(
+            return_value=PollOpenResult(-1001234567890, "regular")
+        )
 
         job = create_poll_job(
             bot,
@@ -127,7 +129,7 @@ class TestCreatePollJob:
         template = _paid_monthly_poll_templates()[0]
         template.update(game_day=game_day, game_hour_utc=game_hour)
         service = PollService(test_db)
-        service.open_regular_poll = AsyncMock(return_value=-123)
+        service.open_regular_poll = AsyncMock(return_value=PollOpenResult(-123, "regular"))
         scheduler = AsyncIOScheduler(timezone="UTC")
         with (
             patch("src.scheduler.get_poll_templates", return_value=[template]),
@@ -152,7 +154,7 @@ class TestCreatePollJob:
         bot_state_service = BotStateService(test_db, default_chat_id=-1001234567890)
         poll_service = PollService(test_db)
 
-        poll_service.open_regular_poll = AsyncMock(return_value=new_chat_id)
+        poll_service.open_regular_poll = AsyncMock(return_value=PollOpenResult(new_chat_id))
 
         job = create_poll_job(
             bot,

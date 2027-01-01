@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 from asyncio import Task
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -41,9 +42,12 @@ from ..poll import (
     read_roster_profiles,
 )
 from ..types import (
+    CachedPoll,
     DBResult,
     GameInfo,
+    GameParticipant,
     GameSkips,
+    GuestFreeReason,
     HallBreakdown,
     HallNamesByPlayer,
     InvariantViolation,
@@ -52,8 +56,12 @@ from ..types import (
     Player,
     PlayerId,
     PollCreationSpec,
+    PollOpenResult,
+    PollState,
     PollTemplate,
     PollTemplateId,
+    ScheduledGame,
+    SingleGameCharge,
     SubscriberCharge,
     SubscriptionResult,
     VotersByHallName,
@@ -72,30 +80,18 @@ from ..utils import (
 )
 from .state import StateError, invalid_state, require_state
 
-# Эти сценарии ещё не разбирают DBResult. Восстановление состояния не должно
-# загружать их зависимости или подменять их одноимёнными функциями DB2.
+# Оставшиеся операции относятся к месячным опросам (пункт 3.4).
 lazy from ..db import (
-    add_transaction,
     close_game,
-    count_player_regular_participations,
-    create_backup,
-    create_game,
     get_fund_balance,
-    get_game,
     get_game_skips,
     get_monthly_game_by_target_month,
-    get_open_game_by_template_id,
     get_open_monthly_game,
     get_poll_templates,
-    get_regular_games_for_date,
     get_single_game_income_stats,
     load_monthly_votes,
-    save_game_participants,
     save_poll_template,
-    update_game_info_message,
-    update_game_last_info_text,
     update_player_and_transaction_atomic,
-    update_player_balance,
 )
 
 logger = logging.getLogger(__name__)
@@ -357,9 +353,9 @@ def calculate_subscription(
 
 
 type ActivePolls = dict[str, PollData]
-type CachedPoll = dict[str, object]
+type RegularGameCharges = tuple[list[GameParticipant], list[SingleGameCharge], list[str]]
 
-_POLL_CACHE = TypeAdapter(dict[str, CachedPoll])
+_POLL_CACHE = TypeAdapter(PollState)
 _CACHED_VOTES = TypeAdapter(dict[str, list[int]])
 
 
@@ -510,6 +506,26 @@ def _read_poll_state(db: DB) -> DBResult[ActivePolls]:
     return Success(restored)
 
 
+@dataclass(frozen=True)
+class RegularPollReport:
+    closed_at: str
+    cost: int
+    final_text: str
+    charged_players: list[SingleGameCharge]
+    subscribed_players: list[str]
+
+
+def _guest_free_reason(
+    entry: PollRosterEntry, previous_games: int, free_games: int, min_players: int
+) -> GuestFreeReason:
+    # Льгота новичка важнее добора, даже если игрок подходит под обе.
+    if previous_games < free_games:
+        return "first_games"
+    if entry.roster_bucket == "main" and 1 <= entry.sort_order <= min_players:
+        return "fill_min_players"
+    return "none"
+
+
 class PollService:
     """Сервис для управления опросами и их состоянием."""
 
@@ -627,10 +643,8 @@ class PollService:
 
     def build_regular_poll_spec(self, poll_template_id: int) -> PollCreationSpec | None:
         """Собирает spec обычного опроса из актуальных данных БД."""
-        template = next(
-            (p for p in get_poll_templates(self._db) if p["id"] == poll_template_id),
-            None,
-        )
+        templates = require_state("poll_templates", db2.get_poll_templates(self._db))
+        template = next((p for p in templates if p["id"] == poll_template_id), None)
         if template is None:
             logging.warning(
                 "⚠️ Шаблон опроса с ID %s не найден, открытие пропущено",
@@ -714,18 +728,21 @@ class PollService:
         chat_id: int,
         poll_template_id: int,
         bot_enabled: bool,
-    ) -> int:
+    ) -> PollOpenResult:
         """Открывает обычный опрос по шаблону из БД."""
-        if get_open_game_by_template_id(self._db, poll_template_id) is not None:
+        opened = require_state(
+            "games", db2.get_open_game_by_template_id(self._db, poll_template_id)
+        )
+        if opened is not None:
             logging.info(
                 "ℹ️ Опрос для шаблона %s уже открыт, повторное открытие пропущено",
                 poll_template_id,
             )
-            return chat_id
+            return PollOpenResult(chat_id)
 
         spec = self.build_regular_poll_spec(poll_template_id)
         if spec is None:
-            return chat_id
+            return PollOpenResult(chat_id)
         return await self.send_poll_spec(bot, chat_id, spec, bot_enabled)
 
     async def open_monthly_subscription_poll(
@@ -757,19 +774,24 @@ class PollService:
                 "ℹ️ Платные опросы не найдены, открытие месячного опроса пропущено"
             )
             return chat_id
-        return await self.send_poll_spec(bot, chat_id, spec, bot_enabled)
+        result = await self.send_poll_spec(bot, chat_id, spec, bot_enabled)
+        return result.chat_id
 
-    def persist_state(self) -> None:
-        """Сохранить данные опросов, но не задачи обновления Telegram."""
+    def _poll_state(self, polls: ActivePolls) -> PollState:
+        """Заранее собирает кэш для той же транзакции, что и изменение игры."""
         if self._restore_failed:
             raise StateError(
                 POLL_STATE_KEY,
                 InvariantViolation("Нельзя сохранять опросы после ошибки восстановления"),
             )
-        payload = {
+        return {
             poll_id: data.model_dump(mode="json", warnings="error")
-            for poll_id, data in self._poll_data.items()
+            for poll_id, data in polls.items()
         }
+
+    def persist_state(self) -> None:
+        """Сохранить данные опросов, но не задачи обновления Telegram."""
+        payload = self._poll_state(self._poll_data)
         require_state(POLL_STATE_KEY, db2.save_state(self._db, POLL_STATE_KEY, payload))
 
     def load_persisted_state(self) -> None:
@@ -908,14 +930,14 @@ class PollService:
         return self._append_roster_legend(text)
 
     def _build_final_roster_text(
-        self, roster: PollRoster, charge_rows: list[dict[str, Any]]
+        self, roster: PollRoster, charge_rows: list[GameParticipant]
     ) -> str:
         """Строит финальный текст regular-опроса из готового состава."""
         if roster.total == 0:
             return "📊 <b>Голосование завершено</b>\n\nНикто не записался."
 
-        # Между сборкой состава и публикацией проходят списания. Для ссылки
-        # и текущего остатка достаточно одного свежего профиля на игрока.
+        # Участникам с разовой оплатой показываем остаток после списания.
+        # Ссылки и остальные балансы читаем из одного свежего снимка.
         profiles = require_state(
             "Профили после списаний",
             read_roster_profiles(self._db, (e.player_id for e in roster.entries)),
@@ -975,31 +997,15 @@ class PollService:
     def _append_roster_legend(text: str) -> str:
         return text + "\n\n⭐️ — абонемент\n🏐 — донат на мяч\n🙋 — гость"
 
-    def _get_single_game_cost(self, poll_name: str) -> int:
-        poll_templates = get_poll_templates(self._db)
-        poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
-        if poll_config is None:
-            return 0
-        return poll_config["cost"]
-
     @staticmethod
-    def _format_charge_summary(charge_rows: list[dict[str, Any]], cost: int) -> str:
+    def _format_charge_summary(charged_count: int, cost: int) -> str:
         """Форматирует финансовый блок для финального сообщения regular-опроса."""
         if cost <= 0:
             return ""
 
-        charged_rows = [
-            row
-            for row in charge_rows
-            if row.get("charge_source") == "single_game"
-            and int(row.get("charged_amount", 0) or 0) > 0
-        ]
-        total_charged = sum(
-            int(row.get("charged_amount", 0) or 0) for row in charged_rows
-        )
         return (
             f"💰 <b>Стоимость разового посещения:</b> {cost}₽\n"
-            f"<b>Итого списано:</b> {total_charged}₽"
+            f"<b>Итого списано:</b> {charged_count * cost}₽"
         )
 
     def update_voters(
@@ -1051,7 +1057,7 @@ class PollService:
         chat_id: int,
         spec: PollCreationSpec,
         bot_enabled: bool,
-    ) -> int:
+    ) -> PollOpenResult:
         """
         Отправка готового spec опроса в чат.
 
@@ -1062,14 +1068,14 @@ class PollService:
             bot_enabled: Флаг включения бота
 
         Returns:
-            Новый chat_id (может измениться при миграции группы)
+            Актуальный чат и ID опроса, только если открытие подтверждено.
         """
         poll_name = spec.poll_name
         question = spec.question
 
         if not bot_enabled:
             logging.info(f"⏸️ Бот выключен, опрос '{poll_name}' не создан")
-            return chat_id
+            return PollOpenResult(chat_id)
 
         logging.info(f"📋 Создание опроса '{poll_name}' в чате {chat_id}")
         logging.debug(f"  Вопрос: {question}")
@@ -1126,7 +1132,7 @@ class PollService:
                     f"❌ Не удалось отправить уведомление о миграции в чат {new_chat_id}"
                 )
 
-            return new_chat_id
+            return PollOpenResult(new_chat_id)
 
         except (TimeoutError, TelegramAPIError, TelegramNetworkError, OSError, ValueError) as e:
             logging.exception(
@@ -1156,7 +1162,12 @@ class PollService:
                     f"создания опроса в чат {chat_id}"
                 )
 
-            return chat_id
+            return PollOpenResult(chat_id)
+
+        if poll_message.poll is None or not poll_message.poll.id:
+            logger.error("В ответе Telegram нет ID опроса %s", poll_name)
+            return PollOpenResult(chat_id)
+        poll_id = poll_message.poll.id
 
         # Отправляем информационное сообщение
         info_message = None
@@ -1199,93 +1210,68 @@ class PollService:
                 f"Возможно, у бота нет прав на закрепление сообщений."
             )
 
-        # Сохраняем данные опроса
-        if poll_message.poll is None:
-            logging.error(
-                f"❌ Опрос '{poll_name}' создан, но poll объект отсутствует в ответе Telegram API. "
-                f"Это неожиданная ошибка API."
-            )
-            return chat_id
-
-        opened_dt = datetime.now(UTC)
-        opened_at = opened_dt.isoformat()
-
-        if not create_game(
-            self._db,
-            poll_id=poll_message.poll.id,
+        data = PollData(
             kind=spec.kind,
-            status="open",
             poll_template_id=spec.poll_template_id,
             poll_name_snapshot=poll_name,
             question_snapshot=question,
-            chat_id=chat_id,
-            poll_message_id=poll_message.message_id,
-            info_message_id=info_message.message_id if info_message else None,
-            opened_at=opened_at,
-            game_date=spec.game_date,
-            place_snapshot=spec.place_snapshot,
-            cost_snapshot=spec.cost_snapshot,
-            cost_per_game_snapshot=spec.cost_per_game_snapshot,
-            target_month_snapshot=spec.target_month_snapshot,
-            options=poll_options,
-            option_poll_names=list(spec.option_poll_names),
-        ):
-            # Критическая ошибка: опрос в Telegram создан, но запись в БД не удалась
-            logging.error(
-                f"❌ КРИТИЧЕСКАЯ ОШИБКА: Опрос '{poll_name}' создан в Telegram, "
-                f"но запись в БД не удалась! poll_id={poll_message.poll.id}. "
-                f"Опрос будет потерян при перезапуске бота."
-            )
-            await self._notify_admin_failed_poll_persistence(
-                bot,
-                chat_id=chat_id,
-                poll_name=poll_name,
-                poll_id=poll_message.poll.id,
-                poll_message_id=poll_message.message_id,
-                info_message_id=info_message.message_id if info_message else None,
-            )
-            # Не создаём PollData, чтобы бот не управлял несохранённым опросом
-            return chat_id
-
-        update_game_info_message(
-            self._db,
-            poll_message.poll.id,
-            info_message_id=info_message.message_id if info_message else None,
-            last_info_text="⏳ Идёт сбор голосов...",
-        )
-
-        self._poll_data[poll_message.poll.id] = PollData(
-            kind=spec.kind,
-            status="open",
-            poll_template_id=spec.poll_template_id,
-            poll_name_snapshot=poll_name,
-            question_snapshot=question,
-            opened_at=opened_at,
+            opened_at=datetime.now(UTC).isoformat(),
             game_date=spec.game_date,
             chat_id=chat_id,
             poll_msg_id=poll_message.message_id,
             info_msg_id=info_message.message_id if info_message else None,
-            final_message_id=None,
-            yes_voters=[],
-            last_message_text="⏳ Идёт сбор голосов...",
             subs=list(spec.subs),
             options=poll_options,
             option_poll_names=list(spec.option_poll_names),
             target_month=spec.target_month_snapshot,
         )
-        self._update_tasks[poll_message.poll.id] = None
-        self.persist_state()
-        # /cancel_game мог прийти, пока Telegram создавал опрос и сообщение с составом.
-        if await self._cancel_if_skipped(bot, self._poll_data[poll_message.poll.id]):
-            return chat_id
-
-        logging.info(
-            f"✅ Опрос '{poll_name}' успешно создан! "
-            f"poll_id={poll_message.poll.id}, chat_id={chat_id}, "
-            f"poll_msg_id={poll_message.message_id}, "
-            f"info_msg_id={info_message.message_id if info_message else 'None'}"
+        result = db2.create_game(
+            self._db,
+            poll_id=poll_id,
+            kind=data.kind,
+            status=data.status,
+            poll_template_id=data.poll_template_id,
+            poll_name_snapshot=poll_name,
+            question_snapshot=question,
+            chat_id=chat_id,
+            poll_message_id=data.poll_msg_id,
+            info_message_id=data.info_msg_id,
+            opened_at=data.opened_at,
+            game_date=data.game_date,
+            place_snapshot=spec.place_snapshot,
+            cost_snapshot=spec.cost_snapshot,
+            cost_per_game_snapshot=spec.cost_per_game_snapshot,
+            target_month_snapshot=data.target_month,
+            options=data.options,
+            option_poll_names=data.option_poll_names,
+            last_info_text=data.last_message_text,
+            poll_state=self._poll_state({**self._poll_data, poll_id: data}),
         )
-        return chat_id
+        match result:
+            case Failure(error):
+                logger.error("Не удалось сохранить опрос %s: %s", poll_id, error)
+                await self._notify_admin_failed_poll_persistence(
+                    bot,
+                    chat_id=chat_id,
+                    poll_name=poll_name,
+                    poll_id=poll_id,
+                    poll_message_id=data.poll_msg_id,
+                    info_message_id=data.info_msg_id,
+                )
+                return PollOpenResult(chat_id)
+            case Success(None):
+                self._poll_data[poll_id] = data
+                self._update_tasks[poll_id] = None
+            case _:
+                raise TypeError("create_game должна вернуть DBResult[None]")
+
+        # /cancel_game мог прийти, пока Telegram создавал опрос и сообщение с составом.
+        if await self._cancel_if_skipped(bot, data):
+            return PollOpenResult(chat_id)
+        logger.info(
+            "Опрос '%s' открыт: poll_id=%s, chat_id=%s", poll_name, poll_id, chat_id
+        )
+        return PollOpenResult(chat_id, poll_id)
 
     async def _update_players_list(self, bot: Bot, poll_id: str) -> None:
         """Обновить список игроков с настраиваемой задержкой."""
@@ -1338,8 +1324,24 @@ class PollService:
                     )
 
                 await edit_with_retry()
+                # Во время сетевого вызова игра могла закрыться. Поздний
+                # ответ не должен вернуть её в кэш или создать новую задачу.
+                if self.get_poll_data(poll_id) is not data:
+                    return
+                updated = data.model_copy(update={"last_message_text": text})
+                require_state(
+                    poll_id,
+                    db2.update_game_last_info_text(
+                        self._db,
+                        poll_id,
+                        text,
+                        poll_state=self._poll_state(
+                            {**self._poll_data, poll_id: updated}
+                        ),
+                    ),
+                )
                 data.last_message_text = text
-                update_game_last_info_text(self._db, poll_id, text)
+                self._update_tasks[poll_id] = None
                 main_count = len(roster.main_entries)
                 reserve_count = len(roster.reserve_entries)
                 booked_count = len(roster.booked_entries)
@@ -1347,6 +1349,7 @@ class PollService:
                     f"✅ Список игроков обновлен для опроса {poll_id}: {roster.total} человек "
                     f"(основных: {main_count}, запасных: {reserve_count}, в листе ожидания: {booked_count})"
                 )
+                return
             except (TimeoutError, TelegramAPIError, TelegramNetworkError, OSError):
                 logging.exception(
                     f"❌ Не удалось отредактировать информационное сообщение для опроса {poll_id} "
@@ -1354,8 +1357,9 @@ class PollService:
                     f"Проверьте права бота и существование сообщения."
                 )
 
-        self._update_tasks[poll_id] = None
-        self.persist_state()
+        if self.get_poll_data(poll_id) is data:
+            self._update_tasks[poll_id] = None
+            self.persist_state()
 
     @staticmethod
     async def _stop_telegram_poll(bot: Bot, chat_id: int, message_id: int) -> bool:
@@ -1403,7 +1407,7 @@ class PollService:
         if not is_game_skipped(
             date.fromisoformat(data.game_date),
             data.poll_template_id,
-            get_game_skips(self._db),
+            require_state("game_skips", db2.get_game_skips(self._db)),
         ):
             return False
         await self.cancel_skipped_games(bot, data.game_date, data.poll_template_id)
@@ -1416,7 +1420,10 @@ class PollService:
         notes = []
         cancelled = []
         # Сначала исключаем ВСЕ затронутые опросы из расчёта, до первого await.
-        for game in get_regular_games_for_date(self._db, game_date, hall_id):
+        games = require_state(
+            "games", db2.get_regular_games_for_date(self._db, game_date, hall_id)
+        )
+        for game in games:
             poll_id = game["poll_id"]
             name = game["poll_name_snapshot"]
             data = self.get_poll_data(poll_id)
@@ -1425,25 +1432,33 @@ class PollService:
                     f"⚠️ {name}: опрос уже закрыт или идёт расчёт. Автоматического возврата нет."
                 )
                 continue
-            if not close_game(
+            match db2.close_game(
                 self._db,
-                poll_id, status="cancelled", closed_at=datetime.now(UTC).isoformat()
+                poll_id,
+                status="cancelled",
+                closed_at=datetime.now(UTC).isoformat(),
             ):
-                notes.append(f"⚠️ {name}: не удалось подтвердить отмену опроса в базе.")
-                continue
-            self.cancel_update_task(poll_id)
-            self.delete_poll(poll_id)
-            cancelled.append(game)
+                case Failure(error):
+                    logger.error("Ошибка отмены игры %s: %s", poll_id, error)
+                    notes.append(
+                        f"⚠️ {name}: не удалось подтвердить отмену опроса в базе."
+                    )
+                case Success(None):
+                    self.cancel_update_task(poll_id)
+                    self.delete_poll(poll_id)
+                    cancelled.append(game)
+                case _:
+                    raise TypeError("close_game должна вернуть DBResult[None]")
 
         if cancelled:
             self.persist_state()
             notes.append(f"Отменено игр без списания: {len(cancelled)}.")
         for game in cancelled:
-            notes.extend(await self._announce_cancelled_game(bot, game))
+            notes.extend(await self._announce_cancelled_game(bot, game, game_date))
         return notes
 
     async def _announce_cancelled_game(
-        self, bot: Bot, game: dict[str, Any]
+        self, bot: Bot, game: ScheduledGame, game_date: str
     ) -> list[str]:
         chat_id = game["chat_id"]
         name = game["poll_name_snapshot"]
@@ -1455,7 +1470,7 @@ class PollService:
         if info_id and not await self._delete_roster_message(bot, chat_id, info_id):
             notes.append(f"⚠️ {name}: не удалось удалить список игроков.")
 
-        when = date.fromisoformat(game["game_date"]).strftime("%d.%m.%Y")
+        when = date.fromisoformat(game_date).strftime("%d.%m.%Y")
         if game["game_hour_utc"] is not None:
             hour = (game["game_hour_utc"] + 3) % 24
             when += f" в {hour:02d}:{game['game_minute_utc']:02d} МСК"
@@ -1488,56 +1503,83 @@ class PollService:
             bot: Экземпляр бота
             poll_id: ID опроса Telegram
         """
-        logging.info(f"🔒 Начало процедуры закрытия опроса poll_id='{poll_id}'...")
-
         data = self.get_poll_data(poll_id)
-        if data is None:
-            game = get_game(self._db, poll_id)
-            if game is None or str(game.get("status")) != "open":
-                logging.info(f"⚠️ Нет активного опроса для закрытия poll_id={poll_id}")
+        match db2.get_game(self._db, poll_id):
+            case Failure(NotFound("game", _)):
+                logger.info("Нет игры для закрытия %s", poll_id)
                 return False
-            logging.warning(
-                f"⚠️ Игра poll_id={poll_id} есть в БД, но отсутствует в памяти. Закрытие пропущено."
-            )
-            return False
+            case Failure(error):
+                logger.error("Не удалось прочитать игру %s: %s", poll_id, error)
+                return False
+            case Success(game):
+                if game["status"] != "open":
+                    return False
+                if data is None or data.status != "open" or data.kind != game["kind"]:
+                    logger.error("Нет активных данных открытой игры %s", poll_id)
+                    return False
+            case _:
+                raise TypeError("get_game не вернула DBResult")
 
         poll_name = data.poll_name_snapshot or poll_id
-        logging.debug(f"Закрываем опрос: poll_id={poll_id}, chat_id={data.chat_id}")
         backup_reason = (
             "monthly_poll_finalize"
             if data.kind == "monthly_subscription"
             else "daily_poll_finalize"
         )
-        create_backup(self._db, backup_reason)
-
-        if await self._cancel_if_skipped(bot, data):
-            return False
-        await self._stop_telegram_poll(bot, data.chat_id, data.poll_msg_id)
-        # Пока Telegram отвечал, /cancel_game мог убрать опрос из активных.
-        if self.get_poll_data(poll_id) is not data or data.status != "open":
-            return False
-
-        if data.kind == "monthly_subscription":
-            if not await self._close_monthly_subscription_poll(bot, poll_id, poll_name, data):
+        try:
+            require_state(backup_reason, db2.create_backup(self._db, backup_reason))
+            if await self._cancel_if_skipped(bot, data):
                 return False
-            logging.debug(f"Очистка данных опроса {poll_id}...")
-            self.delete_poll(poll_id)
-            self.persist_state()
-            logging.info(
-                f"✅ Опрос '{poll_name}' (poll_id={poll_id}) успешно закрыт, данные очищены"
+            await self._stop_telegram_poll(bot, data.chat_id, data.poll_msg_id)
+            # Пока Telegram отвечал, /cancel_game мог убрать опрос из активных.
+            if self.get_poll_data(poll_id) is not data or data.status != "open":
+                return False
+
+            if data.kind == "monthly_subscription":
+                if not await self._close_monthly_subscription_poll(
+                    bot, poll_id, poll_name, data
+                ):
+                    return False
+                self.delete_poll(poll_id)
+                self.persist_state()
+                return True
+
+            report = self._finalize_regular_poll(poll_id, poll_name, data)
+        except StateError:
+            logger.exception("Закрытие опроса %s прервано", poll_id)
+            return False
+
+        # Списание подтверждено. До первого await убираем опрос из памяти,
+        # чтобы повторное закрытие во время отправки не списало деньги снова.
+        self.cancel_update_task(poll_id)
+        self.delete_poll(poll_id)
+        if report.charged_players or report.subscribed_players:
+            await self._send_admin_report(
+                bot,
+                poll_name,
+                report.cost,
+                report.charged_players,
+                report.subscribed_players,
             )
-            return True
+        await self._publish_regular_roster(bot, poll_id, data, report)
+        return True
 
+    def _finalize_regular_poll(
+        self, poll_id: str, poll_name: str, data: PollData
+    ) -> RegularPollReport:
         roster = self._build_regular_roster(data)
-        # С этого момента нельзя обещать отмену: до отправки отчёта уже проходят списания.
-        data.status = "closing"
-
-        # Обработка списания средств для платных залов
-        charge_rows = await self._process_payment_deduction(bot, poll_name, roster)
-
-        final_text = self._build_final_roster_text(roster, charge_rows)
-        single_game_cost = self._get_single_game_cost(poll_name)
-        charge_summary = self._format_charge_summary(charge_rows, single_game_cost)
+        # Как и раньше, цена берётся из действующего шаблона по имени.
+        # При успешном поиске без совпадения сохраняем состав без списаний.
+        templates = require_state("poll_templates", db2.get_poll_templates(self._db))
+        template = next((p for p in templates if p["name"] == poll_name), None)
+        cost = template["cost"] if template is not None else 0
+        participants, charged, subscribed = self._process_payment_deduction(
+            roster, cost
+        )
+        # Все чтения для отчёта должны завершиться до списания. Фактические
+        # остатки разовых игроков ещё раз проверяются при записи.
+        final_text = self._build_final_roster_text(roster, participants)
+        charge_summary = self._format_charge_summary(len(charged), cost)
         if charge_summary:
             final_text += f"\n\n{charge_summary}"
 
@@ -1555,93 +1597,57 @@ class PollService:
             final_text += "\n\n<b>Реквизиты для перевода:</b>\n"
             final_text += "\n".join(payment_lines)
 
-        # Отправляем финальный список новым сообщением с ответом на голосовалку
-        info_msg_id = data.info_msg_id
-        final_message_id: int | None = None
-        try:
-            logging.debug(
-                f"Отправка финального списка новым сообщением для опроса '{poll_name}'..."
-            )
+        closed_at = datetime.now(UTC).isoformat()
+        remaining = self.get_all_polls()
+        del remaining[poll_id]
+        require_state(
+            poll_id,
+            db2.finalize_regular_game(
+                self._db,
+                poll_id,
+                closed_at=closed_at,
+                poll_template_id=template["id"] if template is not None else None,
+                poll_name=poll_name,
+                description=f"Зал: {poll_name} ({datetime.now():%d.%m.%Y})",
+                participants=participants,
+                poll_state=self._poll_state(remaining),
+            ),
+        )
+        return RegularPollReport(closed_at, cost, final_text, charged, subscribed)
 
-            final_message = await self._safe_send_message(
+    async def _publish_regular_roster(
+        self, bot: Bot, poll_id: str, data: PollData, report: RegularPollReport
+    ) -> None:
+        try:
+            message = await self._safe_send_message(
                 bot,
                 chat_id=data.chat_id,
                 reply_to_message_id=data.poll_msg_id,
-                text=final_text,
+                text=report.final_text,
                 parse_mode="HTML",
                 action_name="send final poll roster",
             )
-            if final_message is None:
-                from aiogram.methods import SendMessage
+        except (TimeoutError, TelegramAPIError, OSError):
+            logger.exception("Не удалось отправить финальный список игры %s", poll_id)
+            return
+        if message is None:
+            logger.error("Telegram не подтвердил отправку итога игры %s", poll_id)
+            return
 
-                raise TelegramNetworkError(
-                    method=SendMessage(chat_id=data.chat_id, text=final_text),
-                    message="final poll roster send failed",
-                )
-            final_message_id = final_message.message_id
-            data.final_message_id = final_message_id
-            main_count = len(roster.main_entries)
-            reserve_count = len(roster.reserve_entries)
-            booked_count = len(roster.booked_entries)
-            logging.info(
-                f"✅ Финальный список отправлен новым сообщением для '{poll_name}': "
-                f"{roster.total} участников (основных: {main_count}, "
-                f"запасных: {reserve_count}, в листе ожидания: {booked_count})"
-            )
-
-            if info_msg_id:
-                await self._delete_roster_message(bot, data.chat_id, info_msg_id)
-        except (TimeoutError, TelegramAPIError, TelegramNetworkError, OSError):
-            logging.exception(
-                f"❌ Не удалось отправить финальный список для '{poll_name}' "
-                f"(chat_id={data.chat_id}, reply_to={data.poll_msg_id})"
-            )
-
-        participant_rows: list[dict[str, Any]] = []
-        charge_by_player = {int(row["player_id"]): row for row in charge_rows}
-        for entry in roster.entries:
-            charge = charge_by_player.get(entry.player_id, {})
-            participant_rows.append(
-                {
-                    "player_id": entry.player_id,
-                    "roster_bucket": entry.roster_bucket,
-                    "sort_order": entry.sort_order,
-                    "is_subscriber": bool(
-                        charge.get("is_subscriber", entry.is_subscriber)
-                    ),
-                    "is_guest": bool(charge.get("is_guest", entry.is_guest)),
-                    "guest_free_reason": str(
-                        charge.get(
-                            "guest_free_reason",
-                            entry.guest_free_reason or "none",
-                        )
-                    ),
-                    "charged_amount": int(charge.get("charged_amount", 0) or 0),
-                    "charge_source": str(charge.get("charge_source", "none")),
-                    "balance_before": charge.get("balance_before"),
-                    "balance_after": charge.get("balance_after"),
-                }
-            )
-        if participant_rows:
-            save_game_participants(self._db, poll_id, participant_rows)
-
-        close_game(
-            self._db,
-            poll_id,
-            status="closed",
-            closed_at=datetime.now(UTC).isoformat(),
-            final_message_id=final_message_id,
+        # ID известен только после ответа Telegram. Повторно деньги здесь
+        # не трогаем, даже если запись этого ID завершится ошибкой.
+        require_state(
+            f"games.{poll_id}.final_message_id",
+            db2.close_game(
+                self._db,
+                poll_id,
+                closed_at=report.closed_at,
+                final_message_id=message.message_id,
+            ),
         )
-
-        # Очищаем данные опроса
-        logging.debug(f"Очистка данных опроса {poll_id}...")
-        self.delete_poll(poll_id)
-        self.persist_state()
-        logging.info(
-            f"✅ Опрос '{poll_name}' (poll_id={poll_id}) успешно закрыт, данные очищены"
-        )
-
-        return True
+        data.final_message_id = message.message_id
+        if data.info_msg_id is not None:
+            await self._delete_roster_message(bot, data.chat_id, data.info_msg_id)
 
     async def _close_monthly_subscription_poll(
         self, bot: Bot, poll_id: str, poll_name: str, data: PollData
@@ -1983,198 +1989,71 @@ class PollService:
         )
         return require_state(key, db2.get_player_balance(self._db, entry.player_id))
 
-    async def _process_payment_deduction(
-        self,
-        bot: Bot,
-        poll_name: str,
-        roster: PollRoster,
-    ) -> list[dict[str, Any]]:
-        """
-        Обработка списания средств с игроков без подписки для платных залов.
-
-        Args:
-            bot: Экземпляр бота
-            poll_name: Название опроса
-            roster: Единый состав игроков regular-опроса
-        """
-        # Получаем информацию о стоимости опроса из БД
-        poll_templates = get_poll_templates(self._db)
-        poll_config = next((p for p in poll_templates if p["name"] == poll_name), None)
-
-        if poll_config is None:
-            logging.warning(
-                f"⚠️ Конфигурация опроса '{poll_name}' не найдена, списание пропущено"
-            )
-            return []
-
-        cost = poll_config["cost"]
-        if cost == 0:
-            logging.info(
-                f"ℹ️ Опрос '{poll_name}' бесплатный (cost={cost}), списание не требуется"
-            )
-            return [
-                {
-                    "player_id": entry.player_id,
-                    "name": entry.rendered_name,
-                    "is_subscriber": entry.is_subscriber,
-                    "is_guest": entry.is_guest,
-                    "guest_free_reason": "none",
-                    "charged_amount": 0,
-                    "charge_source": "none",
-                    "balance_before": None,
-                    "balance_after": None,
-                }
-                for entry in roster.entries
-            ]
-
-        logging.info(
-            f"💳 Начало списания для опроса '{poll_name}' (стоимость: {cost}₽)"
-        )
-
-        # Список для статистики
-        charged_players: list[dict[str, Any]] = []
-        subscribed_players: list[str] = []
-        participant_finance_rows: list[dict[str, Any]] = []
-        booked_count = 0
-
-        def append_participant_finance_row(
-            entry: PollRosterEntry,
-            *,
-            is_subscriber: bool,
-            is_guest: bool | None = None,
-            guest_free_reason: str = "none",
-            charged_amount: int = 0,
-            charge_source: str = "none",
-            balance_before: int | None = None,
-            balance_after: int | None = None,
-        ) -> None:
-            participant_finance_rows.append(
-                {
-                    "player_id": entry.player_id,
-                    "name": entry.rendered_name,
-                    "is_subscriber": is_subscriber,
-                    "is_guest": entry.is_guest if is_guest is None else is_guest,
-                    "guest_free_reason": guest_free_reason,
-                    "charged_amount": charged_amount,
-                    "charge_source": charge_source,
-                    "balance_before": balance_before,
-                    "balance_after": balance_after,
-                }
-            )
-
+    def _process_payment_deduction(
+        self, roster: PollRoster, cost: int
+    ) -> RegularGameCharges:
+        """Готовит состав и суммы для единой записи при закрытии игры."""
+        participants: list[GameParticipant] = []
+        charged: list[SingleGameCharge] = []
+        subscribed: list[str] = []
         for entry in roster.entries:
-            if entry.roster_bucket == "booked":
-                booked_count += 1
-                append_participant_finance_row(entry, is_subscriber=entry.is_subscriber)
-                logging.info(
-                    "  ⏭️  Игрок %s (ID: %s) в листе ожидания, списание пропущено",
-                    entry.rendered_name,
-                    entry.player_id,
-                )
+            row = GameParticipant(
+                player_id=entry.player_id,
+                roster_bucket=entry.roster_bucket,
+                sort_order=entry.sort_order,
+                is_subscriber=entry.is_subscriber,
+                is_guest=entry.is_guest,
+                guest_free_reason="none",
+                charge_source="none",
+                charged_amount=0,
+                balance_before=None,
+                balance_after=None,
+            )
+            participants.append(row)
+            # Резерв участвует в расчёте наравне с основой. В ожидании
+            # не учитываем даже абонемент и не читаем историю гостя.
+            if cost == 0 or entry.roster_bucket == "booked":
                 continue
-
-            # Проверяем, есть ли у игрока подписка
             if entry.is_subscriber:
-                subscribed_players.append(entry.rendered_name)
-                append_participant_finance_row(
-                    entry,
-                    is_subscriber=True,
-                    charge_source="subscription",
-                )
-                logging.debug(
-                    f"  ⏭️  Игрок {entry.rendered_name} (ID: {entry.player_id}) с подпиской, списание пропущено"
-                )
+                row["charge_source"] = "subscription"
+                subscribed.append(entry.rendered_name)
                 continue
-
             if entry.is_guest:
-                previous_games = count_player_regular_participations(
-                    self._db, entry.player_id
+                previous_games = require_state(
+                    f"game_participants.{entry.player_id}",
+                    db2.count_player_regular_participations(self._db, entry.player_id),
                 )
-                guest_free_reason = "none"
-                if previous_games < GUEST_FREE_FIRST_GAMES:
-                    guest_free_reason = "first_games"
-                elif (
-                    entry.roster_bucket == "main"
-                    and 1 <= int(entry.sort_order) <= MIN_PLAYERS
-                ):
-                    guest_free_reason = "fill_min_players"
-
-                if guest_free_reason != "none":
-                    append_participant_finance_row(
-                        entry,
-                        is_subscriber=False,
-                        is_guest=True,
-                        guest_free_reason=guest_free_reason,
-                    )
-                    logging.info(
-                        "  ⏭️  Гость %s (ID: %s) играет бесплатно, причина: %s",
-                        entry.rendered_name,
-                        entry.player_id,
-                        guest_free_reason,
-                    )
+                reason = _guest_free_reason(
+                    entry, previous_games, GUEST_FREE_FIRST_GAMES, MIN_PLAYERS
+                )
+                if reason != "none":
+                    row["guest_free_reason"] = reason
                     continue
 
-            old_balance = self._balance_before_single_game(entry)
-
-            # Списываем средства
-            update_player_balance(self._db, entry.player_id, -cost)
-            new_balance = old_balance - cost
-
-            # Добавляем транзакцию в историю
-            game_date = datetime.now().strftime("%d.%m.%Y")
-            description = f"Зал: {poll_name} ({game_date})"
-            add_transaction(
-                self._db,
-                entry.player_id,
-                -cost,
-                description,
-                poll_template_id=poll_config["id"],
-                poll_name_snapshot=poll_name,
-            )
-
-            charged_players.append(
-                {
-                    "name": entry.rendered_name,
-                    "id": entry.player_id,
-                    "old_balance": old_balance,
-                    "new_balance": new_balance,
-                }
-            )
-            append_participant_finance_row(
-                entry,
-                is_subscriber=False,
-                guest_free_reason="none",
-                charged_amount=cost,
+            before = self._balance_before_single_game(entry)
+            after = before - cost
+            row.update(
                 charge_source="single_game",
-                balance_before=old_balance,
-                balance_after=new_balance,
+                charged_amount=cost,
+                balance_before=before,
+                balance_after=after,
             )
-
-            logging.info(
-                f"  💳 Списано {cost}₽ с {entry.rendered_name} (ID: {entry.player_id}), "
-                f"баланс: {old_balance}₽ → {new_balance}₽"
+            charged.append(
+                SingleGameCharge(
+                    id=entry.player_id,
+                    name=entry.rendered_name,
+                    old_balance=before,
+                    new_balance=after,
+                )
             )
-
-        # Отправляем сводку админу
-        if charged_players or subscribed_players:
-            await self._send_admin_report(
-                bot, poll_name, cost, charged_players, subscribed_players
-            )
-
-        total_charged = len(charged_players) * cost
-        logging.info(
-            f"✅ Списание завершено: {len(charged_players)} игроков, "
-            f"итого {total_charged}₽. С подпиской: {len(subscribed_players)}. "
-            f"В листе ожидания (без списания): {booked_count}"
-        )
-        return participant_finance_rows
+        return participants, charged, subscribed
 
     async def _send_admin_report(
         self,
         bot: Bot,
         poll_name: str,
         cost: int,
-        charged_players: list[dict[str, Any]],
+        charged_players: list[SingleGameCharge],
         subscribed_players: list[str],
     ) -> None:
         """
@@ -2219,15 +2098,15 @@ class PollService:
         try:
             logging.debug(f"Отправка сводки о списании админу (ID: {ADMIN_USER_ID})...")
 
-            if ADMIN_USER_ID is not None:
-                await self._safe_send_message(
-                    bot,
-                    chat_id=ADMIN_USER_ID,
-                    text=report,
-                    parse_mode="HTML",
-                    action_name="send charge report to admin",
-                )
-            logging.info("✅ Сводка о списании отправлена админу")
+            message = await self._safe_send_message(
+                bot,
+                chat_id=ADMIN_USER_ID,
+                text=report,
+                parse_mode="HTML",
+                action_name="send charge report to admin",
+            )
+            if message is None:
+                logger.error("Telegram не подтвердил отправку сводки о списании")
         except (TimeoutError, TelegramAPIError, TelegramNetworkError, OSError):
             logging.exception(
                 f"❌ Не удалось отправить сводку о списании админу (ID: {ADMIN_USER_ID})"
